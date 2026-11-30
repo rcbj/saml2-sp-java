@@ -15,11 +15,12 @@ import java.util.Map;
 public final class Cli {
     static final String USAGE = """
 Usage:
-  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
       A new RSA key and a self-signed certificate, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
-      The common name defaults to the host of the configuration's entityId.
+      The certificate is CN=<--cn, default "saml2-sp service provider">, O=saml2-sp, with the entityID
+      (--entity-id, else the configuration's entityId) as a subjectAltName URI: never a bare host.
 
   saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]
       This service provider's SAML metadata, from the configuration and its certificate. Written to
@@ -87,7 +88,8 @@ Usage:
         if (options.containsKey("bits") && bits != 2048 && bits != 3072 && bits != 4096) {
             throw new Exit("--bits must be 2048, 3072 or 4096");
         }
-        Keys.KeyPair pair = Keys.createSelfSigned(paths.commonName, days, bits);
+        Keys.CertificateSubject subject = Keys.serviceProviderSubject(paths.commonName, paths.entityId);
+        Keys.KeyPair pair = Keys.createSelfSigned(subject, days, bits);
         if (paths.key.getParent() != null) Files.createDirectories(paths.key.getParent());
         Files.writeString(paths.key, pair.privateKeyPem());
         Files.writeString(paths.cert, pair.certificatePem());
@@ -101,7 +103,8 @@ Usage:
         }
         System.out.println("Wrote the private key  " + paths.key + " (mode 600)");
         System.out.println("Wrote the certificate  " + paths.cert);
-        System.out.println("  subject   CN=" + paths.commonName);
+        System.out.println("  subject   " + subject.describe());
+        if (!subject.uris().isEmpty()) System.out.println("  altname   URI:" + String.join(", URI:", subject.uris()));
         System.out.println("  valid to  " + pair.validTo());
         System.out.println("  sha256    " + pair.fingerprint256());
     }
@@ -141,6 +144,7 @@ Usage:
         String key = options.get("key");
         String cert = options.get("cert");
         String commonName = options.get("cn");
+        String entityId = options.get("entity-id");
         if (configPath != null) {
             Object parsed = Json.parse(Files.readString(Path.of(configPath)));
             if (!(parsed instanceof Map<?, ?> rawMap)) throw new Exit(configPath + " cannot be read as JSON");
@@ -149,19 +153,11 @@ Usage:
             Path base = Path.of(configPath).toAbsolutePath().getParent();
             key = key == null ? at(raw.get("privateKey"), "privateKey", configPath, base) : key;
             cert = cert == null ? at(raw.get("certificate"), "certificate", configPath, base) : cert;
-            if (commonName == null && raw.get("entityId") instanceof String entity) {
-                try {
-                    String host = java.net.URI.create(entity).getHost();
-                    commonName = host == null || host.isEmpty() ? entity : host;
-                } catch (Exception err) {
-                    Caught.error(err);
-                    commonName = entity;
-                }
-            }
+            if ((entityId == null || entityId.isEmpty()) && raw.get("entityId") instanceof String entity) entityId = entity;
         }
         if (key == null || cert == null) throw new Exit("generate-keys needs --config, or --key and --cert\n\n" + USAGE);
         return new Paths(Path.of(key).toAbsolutePath(), Path.of(cert).toAbsolutePath(),
-            commonName == null || commonName.isEmpty() ? "saml2-sp service provider" : commonName);
+            commonName == null ? "" : commonName, entityId == null ? "" : entityId);
     }
 
     private static String at(Object path, String what, String configPath, Path base) {
@@ -195,7 +191,7 @@ Usage:
         return false;
     }
 
-    private record Paths(Path key, Path cert, String commonName) {}
+    private record Paths(Path key, Path cert, String commonName, String entityId) {}
 
     static final class Exit extends RuntimeException {
         final int status;

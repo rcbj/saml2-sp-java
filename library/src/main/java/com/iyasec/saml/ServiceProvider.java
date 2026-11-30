@@ -5,7 +5,6 @@ package com.iyasec.saml;
 import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
 import com.iyasec.pep.Pep;
-import com.iyasec.pep.PepException;
 import com.iyasec.saml.pep.SamlPep;
 import com.iyasec.saml.ssf.MemorySessionIndex;
 import java.net.URLDecoder;
@@ -79,12 +78,7 @@ public final class ServiceProvider {
     private void startPep() {
         if (config.pep == null) return;
         String entityId = idp == null || idp.entityId == null ? "" : idp.entityId;
-        pep = SamlPep.build(config.pep, entityId, config.entityId, config.privateKeyPem, config.ssfClientKey);
-        try {
-            pep.start();
-        } catch (PepException err) {
-            throw new SamlError("config", err.detail(), err);
-        }
+        pep = SamlPep.buildAndStart(config.pep, entityId, config.entityId, config.privateKeyPem, config.ssfClientKey);
     }
 
     /** The embedded PEP, when the configuration has a {@code pep} section. */

@@ -16,7 +16,6 @@ import com.iyasec.saml.Keys;
 import com.iyasec.saml.SamlError;
 import com.iyasec.saml.SamlLogin;
 import java.math.BigInteger;
-import java.nio.file.Path;
 import java.security.interfaces.RSAPrivateCrtKey;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -44,31 +43,25 @@ public final class SamlPep {
 
     /**
      * The {@code pep} section with this library's defaults filled in, or null
-     * when there is none. {@code pdpUrl} and {@code application} are filled
-     * later, once the identity provider's entityID is known.
+     * when there is none. {@link PepSection#section}, kept here for callers.
      */
     public static Map<String, Object> section(Map<String, Object> config, String baseDir, String idpCaPem) {
-        if (config == null || !config.containsKey("pep") || config.get("pep") == null) return null;
-        if (!(config.get("pep") instanceof Map<?, ?> raw)) throw new SamlError("config", "pep must be an object");
-        Map<String, Object> map = new LinkedHashMap<>();
-        raw.forEach((key, value) -> map.put(String.valueOf(key), value));
-        if (map.get("assertionKey") instanceof String key) {
-            String expanded = com.iyasec.saml.Config.expand(key);
-            if (!expanded.isEmpty() && !Path.of(expanded).isAbsolute()) {
-                String root = baseDir == null ? "" : baseDir;
-                map.put("assertionKey", Path.of(root).resolve(expanded).normalize().toAbsolutePath().toString());
-            } else {
-                map.put("assertionKey", expanded);
-            }
+        return PepSection.section(config, baseDir, idpCaPem);
+    }
+
+    /**
+     * {@link #build}, then the PEP's start: registration, and in local mode
+     * the first pull. An unreachable service is retried on the PEP's own
+     * thread.
+     */
+    public static Pep buildAndStart(Map<String, Object> section, String idpEntityId, String entityId, String spKeyPem, String ssfClientKeyPem) {
+        Pep pep = build(section, idpEntityId, entityId, spKeyPem, ssfClientKeyPem);
+        try {
+            pep.start();
+        } catch (PepException err) {
+            throw new SamlError("config", err.detail(), err);
         }
-        if (!map.containsKey("signals")) {
-            boolean receiver = config.get("ssf") instanceof Map<?, ?> && !Boolean.FALSE.equals(config.get("signals"));
-            map.put("signals", receiver);
-        }
-        if (!map.containsKey("tlsCa") && idpCaPem != null && !idpCaPem.isEmpty()) {
-            map.put("tlsCa", idpCaPem);
-        }
-        return map;
+        return pep;
     }
 
     /**
