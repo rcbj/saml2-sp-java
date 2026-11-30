@@ -48,14 +48,57 @@ public final class Keys {
         }
     }
 
+    /**
+     * What a generated certificate names: its common name, an organization
+     * (empty: none) and URIs for its subjectAltName (a service provider's
+     * entityID), so the certificate says whose it is wherever it is listed.
+     */
+    public record CertificateSubject(String commonName, String organization, java.util.List<String> uris) {
+        public CertificateSubject {
+            commonName = commonName == null ? "" : commonName;
+            organization = organization == null ? "" : organization;
+            uris = uris == null ? java.util.List.of() : java.util.List.copyOf(uris);
+        }
+
+        /** {@code CN=<name>}, then {@code , O=<organization>} when there is one. */
+        public String describe() {
+            return "CN=" + commonName + (organization.isEmpty() ? "" : ", O=" + organization);
+        }
+    }
+
     private Keys() {}
 
+    /**
+     * The subject {@code saml2-sp generate-keys} gives a service provider's
+     * key pair when it is not told otherwise: {@code CN=<commonName>},
+     * {@code O=saml2-sp}, and the entityID as a subjectAltName URI when it is
+     * a URI. Never a bare host name.
+     *
+     * @param commonName the common name; blank is {@code saml2-sp service provider}
+     * @param entityId the service provider's entityID
+     * @return the subject
+     */
+    public static CertificateSubject serviceProviderSubject(String commonName, String entityId) {
+        String cn = commonName == null || commonName.isBlank() ? "saml2-sp service provider" : commonName.strip();
+        String entity = entityId == null ? "" : entityId;
+        boolean uri = entity.contains(":") && entity.codePoints().noneMatch(Character::isWhitespace);
+        return new CertificateSubject(cn, "saml2-sp", uri ? java.util.List.of(entity) : java.util.List.of());
+    }
+
     public static KeyPair createSelfSigned(String commonName, int days, int bits) {
+        return createSelfSigned(new CertificateSubject(commonName, "", java.util.List.of()), days, bits);
+    }
+
+    /**
+     * {@link #createSelfSigned(String, int, int)} with a whole subject: the
+     * common name, an organization and subjectAltName URIs.
+     */
+    public static KeyPair createSelfSigned(CertificateSubject subject, int days, int bits) {
         try {
             KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
             generator.initialize(bits);
             java.security.KeyPair generated = generator.generateKeyPair();
-            X509Certificate certificate = selfSigned((RSAPublicKey) generated.getPublic(), generated.getPrivate(), commonName, days);
+            X509Certificate certificate = selfSigned((RSAPublicKey) generated.getPublic(), generated.getPrivate(), subject, days);
             String keyPem = pem("PRIVATE KEY", generated.getPrivate().getEncoded());
             String certPem = pem("CERTIFICATE", certificate.getEncoded());
             return new KeyPair(keyPem, certPem, generated.getPrivate(), certificate);
@@ -102,10 +145,10 @@ public final class Keys {
         return pem("PRIVATE KEY", key.getEncoded());
     }
 
-    private static X509Certificate selfSigned(RSAPublicKey publicKey, PrivateKey privateKey, String commonName, int days) throws Exception {
+    private static X509Certificate selfSigned(RSAPublicKey publicKey, PrivateKey privateKey, CertificateSubject subject, int days) throws Exception {
         Instant notBefore = Instant.now().minusSeconds(60).truncatedTo(ChronoUnit.SECONDS);
         Instant notAfter = notBefore.plus(days, ChronoUnit.DAYS);
-        byte[] name = name(commonName);
+        byte[] name = name(subject);
         byte[] spki = subjectPublicKeyInfo(publicKey);
         byte[] serial = new byte[8];
         new SecureRandom().nextBytes(serial);
@@ -118,7 +161,7 @@ public final class Keys {
             Der.seq(Der.utc(notBefore), Der.utc(notAfter)),
             name,
             spki,
-            Der.explicit(3, extensions())
+            Der.explicit(3, extensions(subject.uris()))
         );
         Signature signer = Signature.getInstance("SHA256withRSA");
         signer.initSign(privateKey);
@@ -132,9 +175,11 @@ public final class Keys {
         return Der.seq(Der.oid("1.2.840.113549.1.1.11"), Der.nul());
     }
 
-    private static byte[] name(String commonName) {
-        byte[] rdn = Der.seq(Der.oid("2.5.4.3"), Der.utf8(commonName));
-        return Der.seq(Der.set(rdn));
+    private static byte[] name(CertificateSubject subject) {
+        byte[] cn = Der.set(Der.seq(Der.oid("2.5.4.3"), Der.utf8(subject.commonName())));
+        if (subject.organization().isEmpty()) return Der.seq(cn);
+        byte[] o = Der.set(Der.seq(Der.oid("2.5.4.10"), Der.utf8(subject.organization())));
+        return Der.seq(cn, o);
     }
 
     private static byte[] subjectPublicKeyInfo(RSAPublicKey key) {
@@ -142,13 +187,23 @@ public final class Keys {
         return Der.seq(Der.seq(Der.oid("1.2.840.113549.1.1.1"), Der.nul()), Der.bitString(rsa));
     }
 
-    private static byte[] extensions() {
+    private static byte[] extensions(java.util.List<String> uris) {
         byte[] basic = Der.seq(Der.bool(false));
         byte[] usage = Der.bitString(new byte[] {(byte) 0xa0}, 5);
-        return Der.seq(
-            Der.seq(Der.oid("2.5.29.19"), Der.bool(true), Der.octet(basic)),
-            Der.seq(Der.oid("2.5.29.15"), Der.bool(true), Der.octet(usage))
-        );
+        byte[] basicExt = Der.seq(Der.oid("2.5.29.19"), Der.bool(true), Der.octet(basic));
+        byte[] usageExt = Der.seq(Der.oid("2.5.29.15"), Der.bool(true), Der.octet(usage));
+        if (uris.isEmpty()) return Der.seq(basicExt, usageExt);
+        // subjectAltName: each URI a GeneralName uniformResourceIdentifier, [6] IMPLICIT IA5String.
+        byte[][] names = new byte[uris.size()][];
+        for (int i = 0; i < names.length; i++) {
+            String uri = uris.get(i);
+            for (int c = 0; c < uri.length(); c++) {
+                if (uri.charAt(c) > 0x7f) throw new SamlError("config", uri + " cannot be a subjectAltName URI: not ASCII");
+            }
+            names[i] = Der.tagged(0x86, uri.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        }
+        byte[] sanExt = Der.seq(Der.oid("2.5.29.17"), Der.octet(Der.seq(names)));
+        return Der.seq(basicExt, usageExt, sanExt);
     }
 
     private static byte[] pkcs1ToPkcs8(byte[] pkcs1) {
@@ -184,6 +239,7 @@ public final class Keys {
         static byte[] seq(byte[]... parts) { return tag(0x30, concat(parts)); }
         static byte[] set(byte[] part) { return tag(0x31, part); }
         static byte[] octet(byte[] part) { return tag(0x04, part); }
+        static byte[] tagged(int tag, byte[] body) { return tag(tag, body); }
         static byte[] nul() { return new byte[] {0x05, 0x00}; }
         static byte[] bool(boolean value) { return new byte[] {0x01, 0x01, (byte) (value ? 0xff : 0x00)}; }
         static byte[] utf8(String value) { return tag(0x0c, value.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }

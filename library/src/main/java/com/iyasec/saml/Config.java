@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml;
 
-import com.iyasec.saml.pep.SamlPep;
+import com.iyasec.saml.pep.PepSection;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -132,7 +132,7 @@ public final class Config {
         String idpEntityId = config.get("idpEntityId") instanceof String id && !id.isBlank() ? id : null;
         String nameIdFormat = config.get("nameIdFormat") instanceof String format && !format.isBlank() ? format : null;
         String[] ssfClient = ssfClient(config.get("ssf"), base);
-        Map<String, Object> pep = SamlPep.section(config, base, idpCa == null ? "" : idpCa);
+        Map<String, Object> pep = PepSection.section(config, base, idpCa == null ? "" : idpCa);
         return new Resolved(
             entityId, acsUrl, privateKey, Keys.privateKeyPem(privateKey), certificate, Keys.certificatePem(certificate),
             idpMetadata, oneOf(config.get("requestBinding"), REQUEST, "redirect", "requestBinding"),
