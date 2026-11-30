@@ -16,6 +16,7 @@ COPY pom.xml .
 COPY library library
 COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
+COPY demo/public demo/public
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
 RUN git init /opt/iya-pep \
