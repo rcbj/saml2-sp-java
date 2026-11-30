@@ -34,9 +34,11 @@ public final class ServiceProvider {
     );
 
     public final Config.Resolved config;
-    private Metadata.IdpMetadata idp;
+    // refreshMetadata() may replace these while request threads read them, so
+    // each is published by a volatile write and read once per use.
+    private volatile Metadata.IdpMetadata idp;
     private final MemoryReplayCache replayCache;
-    private Pep pep;
+    private volatile Pep pep;
 
     public ServiceProvider(Config.Resolved config, Metadata.IdpMetadata idp, MemoryReplayCache replayCache) {
         this.config = config;
@@ -107,8 +109,9 @@ public final class ServiceProvider {
     }
 
     public Metadata.IdpMetadata idp() {
-        if (idp == null) throw new SamlError("metadata", "the identity provider's metadata has not been loaded");
-        return idp;
+        Metadata.IdpMetadata loaded = idp;
+        if (loaded == null) throw new SamlError("metadata", "the identity provider's metadata has not been loaded");
+        return loaded;
     }
 
     public Metadata.IdpMetadata refreshMetadata() {
@@ -129,8 +132,9 @@ public final class ServiceProvider {
                 throw new SamlError("metadata", "the identity provider metadata file " + source + " cannot be read", err);
             }
         }
-        idp = Metadata.readIdpMetadata(xml, config.idpEntityId);
-        return idp;
+        Metadata.IdpMetadata loaded = Metadata.readIdpMetadata(xml, config.idpEntityId);
+        idp = loaded;
+        return loaded;
     }
 
     public String metadata() {

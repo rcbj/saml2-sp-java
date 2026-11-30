@@ -62,6 +62,7 @@ public final class Demo {
         "post", "HTTP-POST", "redirect", "HTTP-Redirect", "artifact", "HTTP-Artifact");
     private static final int SESSION_MS = 8 * 3600_000;
     private static final int MAX_SESSIONS = 10_000;
+    private static final int PENDING_SECONDS = 600;
     private static final int MAX_BODY = 512 * 1024;
     private static final int LOG_SIZE = 25;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -198,6 +199,10 @@ public final class Demo {
         final Map<String, List<String>> accountSets = new LinkedHashMap<>();
         final Map<String, Set<Stream>> listeners = new LinkedHashMap<>();
         final Map<String, String> verificationsAsked = new LinkedHashMap<>();
+        // Each browser's sign-in attempt (the saml_pending cookie's "attempt")
+        // that has already produced a session, until that cookie would have
+        // expired. Read and written only under state.
+        final Map<String, Long> finishedAttempts = new LinkedHashMap<>();
         ServiceProvider provider;
         final MemorySessionIndex tracked = new MemorySessionIndex();
         volatile SignalsReceiver receiver;
@@ -625,12 +630,18 @@ public final class Demo {
             if (ids.size() > 3) ids = new ArrayList<>(ids.subList(0, 3));
             Map<String, Object> pendingBody = new LinkedHashMap<>();
             pendingBody.put("ids", ids);
+            // One attempt per browser while a sign-in is pending: a second
+            // /login before the first finishes keeps the first's, so however
+            // many sign-ins this browser starts at once, one of them makes its
+            // session and the rest are discarded (see join).
+            pendingBody.put("attempt", previous != null && previous.get("attempt") instanceof String earlier && !earlier.isEmpty()
+                ? earlier : b64(random(18)));
             String setNow = jar.get("aset");
             synchronized (state) {
                 if (setNow != null && accountSets.containsKey(setNow)) pendingBody.put("set", setNow);
             }
             String acsPath = acsPath(sp);
-            String pending = cookie("saml_pending", sealed(pendingBody), acsPath, 600, "None");
+            String pending = cookie("saml_pending", sealed(pendingBody), acsPath, PENDING_SECONDS, "None");
             if ("redirect".equals(request.binding)) {
                 redirect(exchange, request.url, 302, List.of(pending), started);
                 return;
@@ -665,29 +676,21 @@ public final class Demo {
                 long cap = login.sessionNotOnOrAfter == null ? Long.MAX_VALUE : login.sessionNotOnOrAfter.toEpochMilli();
                 long until = Math.min(now + SESSION_MS, cap);
                 String oldSet = pending.get("set") instanceof String text && !text.isEmpty() ? text : cookies(exchange).get("aset");
-                List<Held> accounts = accountsOfSet(oldSet);
-                Held existing = null;
-                for (Held item : accounts) {
-                    if (samePerson(item.session.login, login)) { existing = item; break; }
+                String attempt = pending.get("attempt") instanceof String text && !text.isEmpty() ? text : null;
+                Joined joined = join(attempt, oldSet, sid, login, until);
+                if (joined == null) {
+                    System.out.println("sign-in of " + login.nameId + " discarded: another sign-in this browser started at the same time finished first");
+                    redirect(exchange, "/", 303, List.of(clear), started);
+                    return;
                 }
-                String account = existing != null ? existing.session.account : b64(random(9));
+                Held existing = joined.replaced;
                 if (existing != null) {
-                    synchronized (state) { endSession(existing.sid); }
                     dropTracked(existing.sid);
                     tell(existing.sid, "replaced", Map.of());
                 }
-                String setId = b64(random(32));
-                List<String> order = new ArrayList<>();
-                for (Held item : accounts) order.add(existing != null && item.sid.equals(existing.sid) ? sid : item.sid);
-                if (existing == null) order.add(sid);
-                synchronized (state) {
-                    if (oldSet != null) accountSets.remove(oldSet);
-                    accountSets.put(setId, order);
-                    for (String item : order) {
-                        if (!item.equals(sid) && sessions.containsKey(item)) sessions.get(item).setId = setId;
-                    }
-                    sessions.put(sid, new Session(login, account, until, setId));
-                }
+                String setId = joined.setId;
+                List<String> order = joined.order;
+                String account = joined.account;
                 if (receiver != null) receiver.track(sid, login, Instant.ofEpochMilli(until));
                 else tracked.add(MemorySessionIndex.trackedFrom(sid, login, null, Instant.ofEpochMilli(until)));
                 System.out.println("signed in " + login.nameId + " by " + login.binding + " (assertion " + login.assertionId + "); " + order.size() + " account(s) in this browser");
@@ -703,6 +706,48 @@ public final class Demo {
                 System.out.println("sign-in refused: " + what);
                 send(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p class=\"problem\">" + esc(what) + "</p><p><a href=\"/\">Start again</a></p>").getBytes(StandardCharsets.UTF_8),
                     null, List.of(clear), started);
+            }
+        }
+
+        /** The browser's account set after {@code sid} signs in. */
+        record Joined(String setId, String account, List<String> order, Held replaced) {}
+
+        /**
+         * Records the new session {@code sid} and the browser's account set
+         * after it, in one critical section, so two sign-ins finishing at once
+         * cannot each rebuild from the same old set and drop the other's
+         * account. Several sign-ins one browser started at once share one
+         * {@code attempt} (the saml_pending cookie): the first to finish makes
+         * its session and the rest get null, make none, and leave the browser's
+         * set as the first left it.
+         */
+        Joined join(String attempt, String oldSet, String sid, SamlLogin login, long until) {
+            synchronized (state) {
+                long now = System.currentTimeMillis();
+                if (attempt != null) {
+                    finishedAttempts.values().removeIf(expires -> expires <= now);
+                    if (finishedAttempts.containsKey(attempt)) return null;
+                    if (finishedAttempts.size() >= MAX_SESSIONS) finishedAttempts.remove(finishedAttempts.keySet().iterator().next());
+                    finishedAttempts.put(attempt, now + PENDING_SECONDS * 1000L);
+                }
+                List<Held> accounts = accountsOfSet(oldSet);
+                Held existing = null;
+                for (Held item : accounts) {
+                    if (samePerson(item.session.login, login)) { existing = item; break; }
+                }
+                String account = existing != null ? existing.session.account : b64(random(9));
+                if (existing != null) endSession(existing.sid);
+                String setId = b64(random(32));
+                List<String> order = new ArrayList<>();
+                for (Held item : accounts) order.add(existing != null && item.sid.equals(existing.sid) ? sid : item.sid);
+                if (existing == null) order.add(sid);
+                if (oldSet != null) accountSets.remove(oldSet);
+                accountSets.put(setId, order);
+                for (String item : order) {
+                    if (!item.equals(sid) && sessions.containsKey(item)) sessions.get(item).setId = setId;
+                }
+                sessions.put(sid, new Session(login, account, until, setId));
+                return new Joined(setId, account, order, existing);
             }
         }
 
@@ -852,34 +897,41 @@ public final class Demo {
             endUnmatchedRevocation(event);
         }
 
-        /** iya-sts's CAEP session id is not the assertion SessionIndex, so a session-revoked event does not match this demo's one session. */
+        /**
+         * iya-sts's CAEP session id is not the assertion SessionIndex, so a
+         * session-revoked event can match no tracked session by IdP session.
+         * It then ends the local sessions of the person or email the event
+         * names, and no one else's: with several people signed in, ending a
+         * session the event is not about would sign out the wrong person.
+         */
         void endUnmatchedRevocation(SignalEvent event) {
             if (!Events.EVENT.get("session_revoked").equals(event.type)) return;
             if (event.ended || (event.sessions != null && !event.sessions.isEmpty())) return;
-            String caepSession = event.subject == null ? null : event.subject.get("idpSession");
-            String sid;
-            String sessionIndex;
-            synchronized (state) {
-                if (sessions.size() != 1) return;
-                sid = sessions.keySet().iterator().next();
-                Session found = sessions.get(sid);
-                if (found == null) return;
-                sessionIndex = found.login.sessionIndex;
+            Map<String, String> subject = event.subject == null ? Map.of() : event.subject;
+            java.util.Set<String> matched = new java.util.LinkedHashSet<>();
+            String person = subject.get("person");
+            String email = subject.get("email");
+            if (person != null && !person.isEmpty()) matched.addAll(tracked.byPerson(person));
+            if (email != null && !email.isEmpty()) matched.addAll(tracked.byEmail(email));
+            if (matched.isEmpty()) {
+                System.out.println("ssf: a session-revoked event matched no local session; nothing ended");
+                return;
             }
-            if (java.util.Objects.equals(sessionIndex, caepSession)) return;
-            synchronized (state) { endSession(sid); }
-            dropTracked(sid);
             Object reason = null;
             if (event.payload != null) {
                 if (event.payload.get("reason_user") != null) reason = event.payload.get("reason_user");
                 else if (event.payload.containsKey("reason_admin")) reason = event.payload.get("reason_admin");
                 else reason = event.payload.get("reason");
             }
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("type", shortType(event.type));
-            data.put("reason", reason);
-            tell(sid, "signed-out", data);
-            System.out.println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session");
+            for (String sid : matched) {
+                synchronized (state) { endSession(sid); }
+                dropTracked(sid);
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("type", shortType(event.type));
+                data.put("reason", reason);
+                tell(sid, "signed-out", data);
+            }
+            System.out.println("ssf: the assertion SessionIndex is not the CAEP session id; ended " + matched.size() + " local session(s) of the person the event names");
         }
 
         void logFor(String sid, Map<String, Object> entry) {

@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -59,20 +61,31 @@ public final class SignalsReceiver {
         public void warn(String message) { System.out.println(message); }
         public void error(String message) { System.out.println(message); }
     };
-    private Map<String, Object> config;
-    private Map<String, Object> stream;
-    private List<Map<String, Object>> keys = List.of();
-    private long keysAt;
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "saml2-sp-ssf");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private ScheduledFuture<?> timer;
+    // Written by start() and read by request threads (stream(), verify()) and
+    // the poll thread, so each is published by a volatile write.
+    private volatile Map<String, Object> config;
+    private volatile Map<String, Object> stream;
+    private volatile List<Map<String, Object>> keys = List.of();
+    private volatile long keysAt;
+    // start(), stop() and the poll thread's rescheduling hold this lock, so a
+    // concurrent start() starts once and a stop() racing a poll leaves no timer
+    // and no thread behind. The scheduler is made when polling starts and shut
+    // down by stop(); a later start() makes a new one.
+    private final Object lifecycle = new Object();
+    private ScheduledExecutorService scheduler;
+    private volatile ScheduledFuture<?> timer;
+    // Which start() a polling chain belongs to: a poll still running when
+    // stop() and a new start() happen ends its chain instead of rescheduling
+    // beside the new one. Guarded by lifecycle.
+    private long generation;
     private volatile boolean running;
+    // track() and forget() hold this across the index update and the Add/Remove
+    // Subject enqueue, so a sign-out racing a sign-in of the same person cannot
+    // queue the Remove after the Add.
+    private final Object subjects = new Object();
     private final List<String> ack = new ArrayList<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
-    private final Map<String, List<Handler>> handlers = new LinkedHashMap<>();
+    private final Map<String, List<Handler>> handlers = new ConcurrentHashMap<>();
     private CompletableFuture<Boolean> inflight;
     private final Object gate = new Object();
     private Pep pep;
@@ -131,41 +144,55 @@ public final class SignalsReceiver {
 
     public void track(String localId, SamlLogin login, Instant expiresAt) {
         MemorySessionIndex.Tracked record = MemorySessionIndex.trackedFrom(localId, login, subjectAttribute, expiresAt);
-        index.add(record);
-        if (!addSubjects) return;
-        for (String[] identifier : identifiers(record)) queueSubject(new SubjectCall(true, identifier[0], identifier[1]));
+        synchronized (subjects) {
+            index.add(record);
+            if (!addSubjects) return;
+            for (String[] identifier : identifiers(record)) queueSubject(new SubjectCall(true, identifier[0], identifier[1]));
+        }
     }
 
     public void untrack(String localId) { forget(localId); }
 
     public SignalsReceiver on(String eventType, Handler handler) {
-        handlers.computeIfAbsent(eventType, key -> new ArrayList<>()).add(handler);
+        handlers.computeIfAbsent(eventType, key -> new CopyOnWriteArrayList<>()).add(handler);
         return this;
     }
 
+    /** Starts polling. Safe to call from several threads: the stream is found or created once. */
     public void start() {
-        if (running) return;
-        armPep();
-        config = discover();
-        jwks(true);
-        stream = ensureStream();
-        reportStreamAtStart();
-        Object delivery = stream.get("delivery");
-        if (!(delivery instanceof Map<?, ?> map) || !(map.get("endpoint_url") instanceof String)) {
-            throw new SamlError("ssf", "the stream has no poll endpoint_url");
+        long chain;
+        synchronized (lifecycle) {
+            if (running) return;
+            armPep();
+            config = discover();
+            jwks(true);
+            Map<String, Object> found = ensureStream();
+            stream = found;
+            reportStreamAtStart();
+            Object delivery = found.get("delivery");
+            if (!(delivery instanceof Map<?, ?> map) || !(map.get("endpoint_url") instanceof String)) {
+                throw new SamlError("ssf", "the stream has no poll endpoint_url");
+            }
+            running = true;
+            chain = ++generation;
+            queueApplicationSubject();
+            Object delivered = found.get("events_delivered");
+            int count = delivered instanceof List<?> list ? list.size() : 0;
+            log.info("ssf: polling stream " + found.get("stream_id") + " at " + map.get("endpoint_url") + ", delivering " + count + " event type(s)");
         }
-        running = true;
-        queueApplicationSubject();
-        Object delivered = stream.get("events_delivered");
-        int count = delivered instanceof List<?> list ? list.size() : 0;
-        log.info("ssf: polling stream " + stream.get("stream_id") + " at " + map.get("endpoint_url") + ", delivering " + count + " event type(s)");
-        iteration();
+        iteration(chain);
     }
 
+    /** Stops polling and shuts down the receiver's thread once a poll in progress ends. */
     public void stop() {
-        running = false;
-        if (timer != null) timer.cancel(false);
-        timer = null;
+        synchronized (lifecycle) {
+            running = false;
+            ScheduledFuture<?> pending = timer;
+            if (pending != null) pending.cancel(false);
+            timer = null;
+            if (scheduler != null) scheduler.shutdown();
+            scheduler = null;
+        }
         if (pep != null) setPepStream(EventStream.DOWN);
     }
 
@@ -215,7 +242,7 @@ public final class SignalsReceiver {
         if (reply.status != 200 && reply.status != 204) throw new SamlError("ssf", "verification answered " + reply.status);
     }
 
-    private void iteration() {
+    private void iteration(long chain) {
         if (!running) return;
         long delay = pollIntervalMs;
         try {
@@ -225,7 +252,17 @@ public final class SignalsReceiver {
             log.warn("ssf: poll failed: " + err);
             delay = Math.min(pollIntervalMs * 4L, 60_000L);
         }
-        if (running) timer = scheduler.schedule(this::iteration, delay, TimeUnit.MILLISECONDS);
+        synchronized (lifecycle) {
+            if (!running || chain != generation) return;
+            if (scheduler == null) {
+                scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "saml2-sp-ssf");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
+            timer = scheduler.schedule(() -> iteration(chain), delay, TimeUnit.MILLISECONDS);
+        }
     }
 
     private boolean pollNow() {
@@ -516,11 +553,13 @@ public final class SignalsReceiver {
     }
 
     private void forget(String localId) {
-        MemorySessionIndex.Tracked record = index.take(localId);
-        if (record == null || !addSubjects) return;
-        for (String[] identifier : identifiers(record)) {
-            List<String> others = "email".equals(identifier[0]) ? index.byEmail(identifier[1]) : index.byPerson(identifier[1]);
-            if (others.isEmpty()) queueSubject(new SubjectCall(false, identifier[0], identifier[1]));
+        synchronized (subjects) {
+            MemorySessionIndex.Tracked record = index.take(localId);
+            if (record == null || !addSubjects) return;
+            for (String[] identifier : identifiers(record)) {
+                List<String> others = "email".equals(identifier[0]) ? index.byEmail(identifier[1]) : index.byPerson(identifier[1]);
+                if (others.isEmpty()) queueSubject(new SubjectCall(false, identifier[0], identifier[1]));
+            }
         }
     }
 

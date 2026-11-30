@@ -116,6 +116,23 @@ A caught exception is written to `java.lang.System.Logger` with its stack. The J
 
 A catch that recovers does not throw. It is still logged. A poll is retried, the next signing key is tried, an HTTP error body is read, sign-out still finishes after a revoke fails, and a Shared Signals handler that throws does not stop acknowledgement of that event. Passing a `SamlError` through is not logged again: the foreign exception was logged where it was caught.
 
+## Thread safety
+
+One `ServiceProvider`, one `MemoryReplayCache`, one `MemorySessionIndex` and one `SignalsReceiver` are meant to be shared by every request thread of an application, and each is safe to call from several threads at once:
+
+- `ServiceProvider`: `login`, `acs`, `metadata`, `decide`, `decideSession` and `refreshMetadata` may run concurrently. A metadata refresh publishes the new identity provider metadata whole; a sign-in in progress uses either the old or the new.
+- `MemoryReplayCache.checkAndRecord` is atomic: of several threads presenting one assertion at once, exactly one is accepted.
+- `MemorySessionIndex` holds one lock for every method, so adding, removing and finding sessions from request threads and the receiver's thread is safe.
+- `SignalsReceiver`: `track`, `untrack`, `pollOnce`, `verify`, `start` and `stop` may be called from any thread. `track` and `untrack` update the index and queue Add/Remove Subject under one lock, so the last call queued for a person matches whether they still have a session. Concurrent `pollOnce` calls share one poll. `start` starts once however many threads call it; `stop` cancels the next poll and shuts down the receiver's thread once a poll in progress finishes, and a later `start` makes a new one.
+
+Not shared, or set up before sharing:
+
+- The `SignalsReceiver` builder setters (`tls`, `headers`, `eventsRequested`, `endOn`, `sessionIndex`, `subjectAttribute`, `pollIntervalMs`, `pep`, `addSubjects`, `log`, ...) configure it; call them before `start()` and not afterwards. `on(...)` may be called at any time.
+- `SamlLogin`, `LoginRequest`, `LoginOptions` and `SignalEvent` are plain values for one request or one event; do not change one another thread is reading.
+- Your `EndSessions` callback and event handlers run on the receiver's thread (or the thread calling `pollOnce`) while request threads serve pages, so the state they touch must be thread-safe.
+
+`ConcurrencySignInTest`, `ssf/ConcurrencySignalsTest` and the demo's `ConcurrencyDemoTest` hold this: several users signing in at once, one assertion presented by many threads, the stores under concurrent use, a revocation for one user among several, sign-out racing sign-in, poll versus stop, and several browsers using the demo at once.
+
 ## Tests
 
 ```bash
@@ -145,7 +162,7 @@ The suite includes `TrustChainTest`, which runs the install script's trust-chain
 docker compose up --build
 ```
 
-`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` even when the identity provider metadata is not on disk yet. The home page offers sign-in. `/login` answers a signed AuthnRequest (redirect, or a POST form). `/saml/acs` is the assertion consumer. `/saml/metadata` is this service provider's metadata. Once signed in, the page links `/attribute-protected` and `/orders/42`. Those pages are 401 without a sign-in and otherwise the PEP's `httpStatus()` (200 only for a Permit, 403 on a Deny or any failure). `GET /live-status` does not need an account id. It is JSON: `signedIn` (true when any local account session exists), `subject`, the receiver state, and the Shared Signals events this process has accepted (`type` and `jti` only). A `pep` section adds `pep`, the PEP's status. `GET /pep-status` is that status as JSON and needs a sign-in. No tokens. If the assertion SessionIndex is not the CAEP session id, the event handler ends this demo's one session and says so. `session-revoked` leaves `signedIn` false. A loopback `entityId` and assertion consumer URL follow `PORT`. Any other host stays as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path; the default `http://localhost:3000` is not treated as an explicit public URL. The live script never binds port 3000 or 8081.
+`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` even when the identity provider metadata is not on disk yet. The home page offers sign-in. `/login` answers a signed AuthnRequest (redirect, or a POST form). `/saml/acs` is the assertion consumer. `/saml/metadata` is this service provider's metadata. Once signed in, the page links `/attribute-protected` and `/orders/42`. Those pages are 401 without a sign-in and otherwise the PEP's `httpStatus()` (200 only for a Permit, 403 on a Deny or any failure). `GET /live-status` does not need an account id. It is JSON: `signedIn` (true when any local account session exists), `subject`, the receiver state, and the Shared Signals events this process has accepted (`type` and `jti` only). A `pep` section adds `pep`, the PEP's status. `GET /pep-status` is that status as JSON and needs a sign-in. No tokens. If the assertion SessionIndex is not the CAEP session id, a `session-revoked` event that matches no tracked session ends the local sessions whose person (`iss_sub`) or email matches the event's subject, and no others; an event naming nobody signed in here ends nothing. Every signed-in browser sees every event on its events tab. Sign-ins that one browser starts at once share one attempt in the `saml_pending` cookie: the first to reach `/saml/acs` signs in, and the others are discarded and leave the browser's accounts as they were. `session-revoked` leaves `signedIn` false. A loopback `entityId` and assertion consumer URL follow `PORT`. Any other host stays as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path; the default `http://localhost:3000` is not treated as an explicit public URL. The live script never binds port 3000 or 8081.
 
 `demo/saml.json` points at `file:` paths under `demo/generated/` and does not contain a key. Generate the key pair and, against a running iya-sts, register the application with:
 
