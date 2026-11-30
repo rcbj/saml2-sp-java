@@ -211,7 +211,7 @@ The PEP's credential is the same in both modes: a certified key and a DPoP-bound
 
 ## Testing central against local
 
-The Rust library compares `central` and `local` with an AuthZEN case table and `scripts/live_authzen.py`. This Java library does not carry that table or that script. `docker build --target test .` runs the SAML wiring tests (subject id, section defaults, the two key refusals, and a Deny for an untracked or expired session). It does not start a PEP against a PDP.
+`library/src/test/resources/authzen/cases.json` is the AuthZEN case table. `AuthzenTest` decides it offline: a local PEP against a stub PDP that serves the table's rows and the `.xml` documents. `liveCentralEqualsLocal` runs only when `AUTHZEN_LIVE` names the settings file `scripts/live_authzen.py` writes. With the variable unset the test returns, so `docker build --target test .` stays green and does not start iya-sts. The script provisions a fresh iya-sts (the directory person, two PEP accounts, the catalogue, the ALFA policies) and runs that test in a Maven container, once for the realm root and once for the application's own policy. A case whose central answer, local answer and table disagree fails the script. `--write-xml` rewrites the table's `.xml` files from what iya-sts stored.
 
 ## The demo
 
@@ -229,7 +229,7 @@ docker compose up --build
 
 Run it again against the same iya-sts to switch the mode: the account, the key and an administrator's policy are kept, and the PEP is bound again. `GET /live-status` includes the PEP's status under `pep`. The image copies `demo/saml.json` in when it is built, so rebuild after the script writes the section. Compose mounts `demo/generated`, which holds the PEP's key and the receiver's key. Neither enters the image (`.dockerignore` admits only `idp-ca.pem`).
 
-The signed-in home page links the two protected pages. `GET /pep-status` returns `{pep: ...}` as JSON and is 401 without a sign-in. This demo does not have the Rust demo's three tabs, collapsible panes, or `pep.js`. It does not have a Playwright UI test (`live_ui.py`) or a live script that flips the policy and checks a denied user. Those remain in the Rust library.
+The signed-in home page links the two protected pages and, in the top bar, names the signed-in person and offers sign-out. `GET /pep-status` returns `{pep: ...}` as JSON and is 401 without a sign-in. `scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) runs the demo central, then local. In each mode the test user gets 200 on `GET /attribute-protected` and `GET /orders/42`, and 403 on `POST /orders/42`. A second user, `saml-demo-denied`, with `attr1` `not-abc123`, gets 403 on `/attribute-protected` and 200 on `GET /orders/42`, then signs out. After the local checks the application's own policy is rewritten to deny read. Within `PEP_FLIP_TIMEOUT` seconds (30) `GET /orders/42` is 403 because `pep-policies-changed` arrived on the signal stream (`eventsReceived` increased and `syncToken` moved). The same run checks `library/src/test/resources/authzen/demo-orders.xml` against the XACML iya-sts stored. `scripts/live_ui.py` drives headless Chromium through the same pages: the allowed user sees 200, and the denied user sees 403 on `/attribute-protected` and on `POST /orders/42`, while `GET /orders/42` stays 200. `ProtectedPagesTest` covers those pages without iya-sts. This demo does not have the Rust demo's three tabs, collapsible panes, or `pep.js`.
 
 ## See also
 

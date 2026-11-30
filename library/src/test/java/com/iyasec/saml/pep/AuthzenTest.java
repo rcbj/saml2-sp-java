@@ -5,6 +5,7 @@ package com.iyasec.saml.pep;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -116,6 +117,125 @@ class AuthzenTest {
         }
         assertEquals(table.get("cases").size(), run, "every case has a phase this runner knows");
         assertTrue(failures.isEmpty(), failures.size() + " of " + run + " cases:\n" + String.join("\n", failures));
+    }
+
+    /**
+     * Central against local on a provisioned iya-sts. Runs only when
+     * {@code AUTHZEN_LIVE} names the settings file {@code scripts/live_authzen.py}
+     * writes. A case whose central answer, local answer and table disagree is a failure.
+     */
+    @Test
+    void liveCentralEqualsLocal() throws Exception {
+        String path = System.getenv("AUTHZEN_LIVE");
+        if (path == null || path.isBlank()) {
+            System.err.println("liveCentralEqualsLocal: AUTHZEN_LIVE is not set; scripts/live_authzen.py runs it");
+            return;
+        }
+        JsonNode settings = JSON.readTree(Files.readString(Path.of(path)));
+        String phase = settings.path("phase").asText();
+        JsonNode table = JSON.readTree(textResource("cases.json"));
+        ServiceProvider central = null;
+        ServiceProvider local = null;
+        try {
+            central = liveProvider(settings, table, "central");
+            local = liveProvider(settings, table, "local");
+            for (var pair : List.of(Map.entry("central", central), Map.entry("local", local))) {
+                var pep = pair.getValue().pep();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                while (!(pep.status().registered && ("central".equals(pair.getKey()) || pep.status().holdsPolicy))) {
+                    assertTrue(System.nanoTime() < deadline, "the " + pair.getKey() + " PEP did not get ready: " + pep.status().lastError);
+                    Thread.sleep(200);
+                }
+                System.err.println(pair.getKey() + " PEP ready: policies " + pep.status().policyCount + " token " + pep.status().syncToken
+                    + ", catalogue subject properties " + pep.status().catalogueSubjectProperties);
+            }
+            ArrayNode mismatches = JSON.createArrayNode();
+            int run = 0;
+            int equal = 0;
+            int expected = 0;
+            for (JsonNode one : table.get("cases")) {
+                if (!phase.equals(phaseOf(one))) continue;
+                run++;
+                Decision fromCentral = ask(central, table, one);
+                Decision fromLocal = ask(local, table, one);
+                JsonNode centralAnswer = answerOf(fromCentral);
+                JsonNode localAnswer = answerOf(fromLocal);
+                boolean same = centralAnswer.equals(localAnswer);
+                boolean right = expected(fromCentral, one.get("expect")) && expected(fromLocal, one.get("expect"));
+                if (same) equal++;
+                if (right) expected++;
+                System.err.println((same && right ? "ok   " : "FAIL ") + one.path("name").asText() + ": central " + centralAnswer + " local " + localAnswer);
+                if (!(same && right)) {
+                    ObjectNode mismatch = mismatches.addObject();
+                    mismatch.put("phase", phase);
+                    mismatch.put("case", one.path("name").asText());
+                    mismatch.set("central", centralAnswer);
+                    mismatch.put("centralWhy", fromCentral.why() == null ? "" : fromCentral.why());
+                    mismatch.set("local", localAnswer);
+                    mismatch.put("localWhy", fromLocal.why() == null ? "" : fromLocal.why());
+                    mismatch.set("expected", one.get("expect"));
+                }
+            }
+            ObjectNode report = JSON.createObjectNode();
+            report.put("phase", phase);
+            report.put("casesRun", run);
+            report.put("centralEqualsLocal", equal);
+            report.put("equalExpected", expected);
+            report.set("mismatches", mismatches);
+            JsonNode out = settings.get("out");
+            if (out != null && out.isTextual()) {
+                Files.writeString(Path.of(out.asText()), JSON.writerWithDefaultPrettyPrinter().writeValueAsString(report));
+            }
+            assertTrue(mismatches.isEmpty(), mismatches.size() + " of " + run + " cases differ:\n" + mismatches);
+        } finally {
+            stop(central);
+            stop(local);
+        }
+    }
+
+    private static ServiceProvider liveProvider(JsonNode settings, JsonNode table, String mode) {
+        Map<String, Object> config = JSON.convertValue(settings.get("saml"), new TypeReference<LinkedHashMap<String, Object>>() {});
+        JsonNode pep = settings.path("peps").path(mode);
+        List<String> obligations = new ArrayList<>();
+        for (JsonNode item : table.path("supportedObligations")) {
+            if (item.isTextual()) obligations.add(item.asText());
+        }
+        Map<String, Object> section = new LinkedHashMap<>();
+        section.put("name", pep.path("name").asText());
+        section.put("mode", mode);
+        section.put("assertionKey", pep.path("assertionKey").asText());
+        section.put("pollIntervalMs", 1000);
+        section.put("heartbeatIntervalMs", 5000);
+        section.put("supportedObligations", obligations);
+        config.put("pep", section);
+        return ServiceProvider.create(config);
+    }
+
+    private static void stop(ServiceProvider provider) {
+        if (provider == null || provider.pep() == null) return;
+        try {
+            provider.pep().stop();
+        } catch (RuntimeException ignored) {
+            // The report is already written.
+        }
+    }
+
+    private static JsonNode answerOf(Decision decision) {
+        if (decision.kind() == Decision.Kind.PERMIT) {
+            ObjectNode answer = JSON.createObjectNode();
+            answer.put("decision", "Permit");
+            ArrayNode obligations = answer.putArray("obligations");
+            for (Obligation obligation : decision.obligations()) {
+                ObjectNode item = obligations.addObject();
+                item.put("id", obligation.id);
+                item.put("type", obligation.kind);
+                item.set("properties", obligation.properties.deepCopy());
+            }
+            return answer;
+        }
+        ObjectNode answer = JSON.createObjectNode();
+        answer.put("decision", decision.kind() == Decision.Kind.DENY ? "Deny" : "Unavailable");
+        return answer;
     }
 
     private static ServiceProvider provider(int port, Path key, JsonNode table) {

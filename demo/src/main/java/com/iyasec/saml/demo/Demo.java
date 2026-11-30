@@ -189,6 +189,7 @@ public final class Demo {
         final byte[] secret;
         final byte[] styles;
         final byte[] appJs;
+        final byte[] menuJs;
         final Map<String, Object> file;
         final boolean signalsOff;
         final Map<String, Object> ssf;
@@ -214,6 +215,7 @@ public final class Demo {
             Path here = Path.of("demo");
             this.styles = Files.readAllBytes(here.resolve("public").resolve("styles.css"));
             this.appJs = Files.readAllBytes(here.resolve("public").resolve("app.js"));
+            this.menuJs = Files.readAllBytes(here.resolve("public").resolve("menu.js"));
             this.file = readFile();
             this.signalsOff = Boolean.FALSE.equals(file.get("signals"));
             Map<String, Object> block = asMap(file.get("ssf"));
@@ -222,6 +224,20 @@ public final class Demo {
             this.receiverState = signalsOff
                 ? "not configured (signals are off)"
                 : ssf != null ? "starting" : "not configured (no ssf block in the configuration file)";
+        }
+
+        /** Binds 127.0.0.1 and returns. The tests use a port of 0. {@link #serve()} keeps the public bind. */
+        HttpServer listen() throws IOException {
+            secureFromConfig();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", options.port), 0);
+            server.createContext("/", this::handle);
+            server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "saml2-sp-demo");
+                thread.setDaemon(true);
+                return thread;
+            }));
+            server.start();
+            return server;
         }
 
         void serve() throws IOException {
@@ -287,6 +303,10 @@ public final class Demo {
             }
             if ("/app.js".equals(path)) {
                 send(exchange, 200, appJs, Map.of("content-type", "text/javascript; charset=utf-8", "cache-control", "max-age=300"), null, started);
+                return;
+            }
+            if ("/menu.js".equals(path)) {
+                send(exchange, 200, menuJs, Map.of("content-type", "text/javascript; charset=utf-8", "cache-control", "max-age=300"), null, started);
                 return;
             }
             Matcher scoped = ACCOUNT.matcher(path);
@@ -445,26 +465,30 @@ public final class Demo {
             } catch (Exception err) {
                 Caught.error(err);
                 send(exchange, 403, page("Forbidden", "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for: the service provider is not configured: "
-                    + esc(messageOf(err)) + "</p>").getBytes(StandardCharsets.UTF_8), null, null, started);
+                    + esc(messageOf(err)) + "</p>", held.session.login).getBytes(StandardCharsets.UTF_8), signedInHeaders(), null, started);
                 return;
             }
             boolean attribute = "/attribute-protected".equals(path);
             String action = attribute || "GET".equals(method) ? "read" : "write";
             String type = attribute ? "attribute-protected" : "order";
             String id = attribute ? "attr1" : orderId(path);
-            Decision decision = sp.decideSession(tracked, held.sid, held.session.login, Access.of(action, type, id));
+            SamlLogin login = held.session.login;
+            Decision decision = sp.decideSession(tracked, held.sid, login, Access.of(action, type, id));
             String note = "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: it is not in your SAML assertion.</small></p>";
             String html;
             if (decision.isPermit()) {
                 html = attribute
-                    ? page("Attribute-protected", "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + note)
-                    : page("Order", "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>");
+                    ? page("Attribute-protected", "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + note, login)
+                    : page("Order", "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>", login);
             } else if (decision.kind() == Decision.Kind.DENY) {
-                html = page("Forbidden", "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(decision.why()) + "</p>" + (attribute ? note : ""));
+                html = attribute
+                    ? page("Forbidden", "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(decision.why()) + "</p>" + note, login)
+                    : page("Forbidden", "<h1>Not allowed</h1><p>The PEP denied <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(decision.why()) + "</p>", login);
             } else {
-                html = page("Forbidden", "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + esc(decision.why()) + "</p>" + (attribute ? note : ""));
+                String why = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + esc(decision.why()) + "</p>" + (attribute ? note : "");
+                html = page("Forbidden", why, login);
             }
-            send(exchange, decision.httpStatus(), html.getBytes(StandardCharsets.UTF_8), null, null, started);
+            send(exchange, decision.httpStatus(), html.getBytes(StandardCharsets.UTF_8), signedInHeaders(), null, started);
         }
 
         void pepStatus(HttpExchange exchange, boolean[] started) throws Exception {
@@ -581,7 +605,7 @@ public final class Demo {
             options.relayState = "/";
             options.nonce = nonce;
             options.responseBinding = responseBinding;
-            options.forceAuthn = add || again != null;
+            options.forceAuthn = add || again != null || "1".equals(first(query, "force"));
             if (again != null) {
                 options.subjectHint = again.session.login.nameId;
                 options.subjectHintFormat = again.session.login.nameIdFormat == null || again.session.login.nameIdFormat.isEmpty()
@@ -995,9 +1019,10 @@ public final class Demo {
                 String encrypted = login.encrypted
                     ? "arrived encrypted (EncryptedAssertion), decrypted with this service provider's key"
                     : "arrived in clear";
+                String binding = login.binding == null ? "" : login.binding;
                 String identity = "<table class=\"facts\"><tr><th>NameID</th><td>" + esc(login.nameId) + "<br><small>" + esc(login.nameIdFormat)
                     + "</small></td></tr><tr><th>Identity provider</th><td>" + esc(login.issuer) + "</td></tr><tr><th>Response binding</th><td>"
-                    + esc(BINDING_LABEL.getOrDefault(login.binding, login.binding == null ? "" : login.binding)) + "</td></tr><tr><th>Authenticated</th><td>"
+                    + esc(BINDING_LABEL.getOrDefault(binding, binding)) + "</td></tr><tr><th>Authenticated</th><td>"
                     + esc(instant) + "<br><small>" + esc(login.authnContextClassRef) + "</small></td></tr><tr><th>Session index</th><td>"
                     + esc(login.sessionIndex) + "</td></tr><tr><th>Assertion</th><td>" + esc(login.assertionId) + "<br><small>" + encrypted
                     + "; signature verified</small></td></tr></table><h2>Attributes</h2>"
@@ -1006,12 +1031,12 @@ public final class Demo {
                 int last = session.signals.isEmpty() ? 0 : ((Number) session.signals.get(0).get("id")).intValue();
                 String panel = "events".equals(tab) ? eventsPanel(base, session, notice) : identity;
                 String goneRow = gone == null ? "" : "<p class=\"notice\">" + esc(gone) + "</p>";
-                return page("Signed in", "<h1>Signed in as " + esc(login.nameId) + "</h1>"
+                return page("Signed in", "<h1>Signed in as " + esc(displayName(login)) + "</h1>"
                     + "<p><a href=\"/attribute-protected\">Attribute-protected</a> · <a href=\"/orders/42\">Order 42</a></p>"
                     + accountBar(accounts, session) + goneRow
                     + tabs(base, tab, count) + "<p id=\"signal-banner\" class=\"problem\" hidden></p><p id=\"signal-toast\" class=\"notice\" hidden></p>"
                     + "<div role=\"tabpanel\" id=\"panel\" data-base=\"" + base + "\" data-tab=\"" + tab + "\" data-last-id=\"" + last + "\">" + panel
-                    + "</div><form method=\"post\" action=\"" + base + "/logout\" class=\"inline\"><button type=\"submit\">Sign out of this account</button></form><script src=\"/app.js\"></script>");
+                    + "</div><form method=\"post\" action=\"" + base + "/logout\" class=\"inline\"><button type=\"submit\">Sign out of this account</button></form><script src=\"/app.js\"></script>", login);
             }
             String requestBinding = "(configuration not loaded)";
             String entity = "the identity provider";
@@ -1029,6 +1054,7 @@ public final class Demo {
             return page("Sign in", "<h1>Sign in with SAML 2.0</h1>" + problemRow
                 + "<p>Service provider-initiated single sign-on: this application sends a <strong>signed</strong> AuthnRequest on <strong>"
                 + esc(requestBinding) + "</strong> to " + esc(entity) + ", and asks for the Response on the binding you pick.</p>"
+                + "<p class=\"buttons\"><a class=\"button primary\" href=\"/login\">Sign in with SAML 2.0</a></p>"
                 + "<p class=\"buttons\">" + buttons + "</p><p><a href=\"/saml/metadata\">This service provider's metadata</a></p>");
         }
 
@@ -1113,10 +1139,59 @@ public final class Demo {
             return "<a class=\"page-tab\" role=\"tab\" href=\"" + base + "/?tab=" + name + "\" aria-selected=\"" + name.equals(active) + "\"" + current + ">" + label + "</a>";
         }
 
+        static final String SIGNED_IN_CSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+        Map<String, String> signedInHeaders() {
+            return Map.of("content-security-policy", SIGNED_IN_CSP);
+        }
+
         String page(String title, String body) {
+            return page(title, body, null);
+        }
+
+        /** A page. A signed-in person gets the top bar: the page links and the account menu. */
+        String page(String title, String body, SamlLogin who) {
+            String nav = who == null ? "" : siteNav();
+            String menu = who == null ? "" : userMenu(who);
+            String script = who == null ? "" : "<script src=\"/menu.js\" defer></script>";
             return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
-                + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">saml2-sp demo</a></header><main>\n"
-                + body + "\n</main><footer>A traditional web application signing in with SAML 2.0.</footer></body>\n</html>\n";
+                + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header class=\"topbar\"><a href=\"/\">saml2-sp demo</a>"
+                + nav + menu + "</header><main>\n" + body + "\n</main><footer>A traditional web application signing in with SAML 2.0.</footer>"
+                + script + "</body>\n</html>\n";
+        }
+
+        String siteNav() {
+            return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a><a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
+        }
+
+        String userMenu(SamlLogin login) {
+            String name = displayName(login);
+            String initial = "?";
+            for (int index = 0; index < name.length(); index++) {
+                char c = name.charAt(index);
+                if (Character.isLetterOrDigit(c)) {
+                    initial = String.valueOf(Character.toUpperCase(c));
+                    break;
+                }
+            }
+            String detail = "";
+            for (String attribute : List.of("displayName", "urn:oid:2.16.840.1.113730.3.1.241", "cn", "urn:oid:2.5.4.3", "mail", "email")) {
+                String value = firstAttribute(login, attribute);
+                if (value != null && !value.isEmpty() && !value.equals(name)) {
+                    detail = "<span class=\"muted small\">" + esc(value) + "</span>";
+                    break;
+                }
+            }
+            String shown = esc(name);
+            return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial)
+                + "</span><span class=\"menu-name\" title=\"" + shown + "\">" + shown + "</span><span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<div class=\"menu-row static\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial) + "</span><span class=\"menu-who\"><span>" + shown + "</span>" + detail + "</span></div>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?force=1\"><span class=\"avatar plus\" aria-hidden=\"true\">+</span>Sign in with another account</a>"
+                + "<p class=\"muted small menu-note\">The identity provider asks who you are (ForceAuthn), even if it already knows. This demo keeps the accounts in this browser; another account is added beside this one.</p>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out " + shown + "</button></form></div></details>";
         }
 
         void send(HttpExchange exchange, int status, byte[] body, Map<String, String> extra, List<String> cookies, boolean[] started) throws IOException {
@@ -1366,6 +1441,29 @@ public final class Demo {
     static String messageOf(Throwable err) {
         String message = err.getMessage();
         return message == null || message.isBlank() ? err.toString() : message;
+    }
+
+    /** Who a page names: the username, else the email, else the NameID. */
+    static String displayName(SamlLogin login) {
+        if (login == null) return "";
+        String username = login.username();
+        if (username != null && !username.isEmpty()) return username;
+        for (String name : List.of(
+            "mail", "email",
+            "urn:oid:0.9.2342.19200300.100.1.3",
+            "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")) {
+            String value = firstAttribute(login, name);
+            if (value != null && !value.isEmpty()) return value;
+        }
+        return login.nameId == null ? "" : login.nameId;
+    }
+
+    static String firstAttribute(SamlLogin login, String name) {
+        if (login == null || login.attributes == null) return null;
+        List<String> values = login.attributes.get(name);
+        if (values == null) return null;
+        for (String value : values) if (value != null && !value.isEmpty()) return value;
+        return null;
     }
 
     static String esc(Object value) {

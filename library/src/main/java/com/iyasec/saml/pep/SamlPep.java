@@ -164,9 +164,14 @@ public final class SamlPep {
     /** {@link Pep#status()} as a map a health page can write. It holds no secret. */
     public static Map<String, Object> statusMap(Pep pep) {
         try {
-            JsonNode node = JSON.valueToTree(pep.status());
+            var status = pep.status();
+            JsonNode node = JSON.valueToTree(status);
             Map<String, Object> out = new LinkedHashMap<>();
             node.fields().forEachRemaining(field -> out.put(field.getKey(), JSON.convertValue(field.getValue(), Object.class)));
+            // The health page names the mode and the stream the way the service does
+            // (central, local, requested), not the enum constant.
+            if (status.mode != null) out.put("mode", status.mode.asString());
+            if (status.eventStream != null) out.put("eventStream", status.eventStream.asString());
             return out;
         } catch (RuntimeException err) {
             Caught.warn(err);
