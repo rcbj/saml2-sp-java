@@ -60,9 +60,13 @@ class HomeTabsTest {
             assertTrue(pep.contains("No policy enforcement point is configured."), pep);
 
             String rows = Demo.App.pepRows(Map.of("name", "demo", "decisions", 4, "allowed", 3, "refused", 1));
-            assertTrue(rows.contains("<th>decisions</th><td>4</td>"), rows);
-            assertTrue(rows.contains("<th>allowed</th><td>3</td>"), rows);
-            assertTrue(rows.contains("<th>refused</th><td>1</td>"), rows);
+            assertTrue(rows.contains("id=\"pep-decisions\""), rows);
+            assertTrue(rows.contains("id=\"pep-cached-policy\""), rows);
+            assertTrue(rows.contains("id=\"pep-the-pep\""), rows);
+            assertTrue(rows.contains("id=\"pep-control-plane\""), rows);
+            assertTrue(rows.contains("<th>Decisions</th><td>4</td>"), rows);
+            assertTrue(rows.contains("<th>Allowed</th><td>3</td>"), rows);
+            assertTrue(rows.contains("<th>Denied</th><td>1</td>"), rows);
         } finally {
             Files.deleteIfExists(config);
         }
