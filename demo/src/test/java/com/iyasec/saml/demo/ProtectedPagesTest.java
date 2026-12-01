@@ -66,6 +66,8 @@ class ProtectedPagesTest {
             assertTrue(home.body.contains("acct-menu") && home.body.contains("title=\"alice\">alice</span>"), home.body);
             assertTrue(home.body.contains("<h1>Signed in as alice</h1>") && home.body.contains("href=\"/login?force=1\""), home.body);
             assertTrue(home.body.contains("<form method=\"post\" action=\"/logout\">"), home.body);
+            assertTrue(home.body.contains("role=\"tablist\""), home.body);
+            assertTrue(home.body.contains(">Identity</a>") && home.body.contains("CAEP &amp; RISC events") && home.body.contains(">Policy enforcement</a>"), home.body);
         }
     }
 

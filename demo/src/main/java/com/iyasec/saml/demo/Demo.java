@@ -376,9 +376,10 @@ public final class Demo {
                     dropProvider();
                     problem = "The service provider is not configured yet: " + messageOf(err) + ". Run the setup script (python scripts/configure_iya_sts.py).";
                 }
-                String tab = "events".equals(first(query, "tab")) ? "events" : "identity";
+                String asked = first(query, "tab");
+                String tab = "events".equals(asked) || "pep".equals(asked) ? asked : "identity";
                 String verify = first(query, "verify");
-                String notice = "sent".equals(verify) ? "Verification event requested; it shows in the log within a few seconds."
+                String notice = "sent".equals(verify) ? "A verification event was requested; it appears below when the transmitter sends it."
                     : "failed".equals(verify) ? "The identity provider refused the verification request; see the demo's log." : null;
                 String gone = query.containsKey("gone") ? "The account you opened is no longer signed in here." : null;
                 Map<String, String> headers = new LinkedHashMap<>();
@@ -1081,7 +1082,7 @@ public final class Demo {
                     + (rows.length() == 0 ? "<p>The identity provider released no attributes.</p>" : "<table class=\"facts\">" + rows + "</table>");
                 int count = session.signals.size();
                 int last = session.signals.isEmpty() ? 0 : ((Number) session.signals.get(0).get("id")).intValue();
-                String panel = "events".equals(tab) ? eventsPanel(base, session, notice) : identity;
+                String panel = "events".equals(tab) ? eventsPanel(base, session, notice) : "pep".equals(tab) ? policyPanel(sp) : identity;
                 String goneRow = gone == null ? "" : "<p class=\"notice\">" + esc(gone) + "</p>";
                 return page("Signed in", "<h1>Signed in as " + esc(displayName(login)) + "</h1>"
                     + "<p><a href=\"/attribute-protected\">Attribute-protected</a> · <a href=\"/orders/42\">Order 42</a></p>"
@@ -1110,6 +1111,31 @@ public final class Demo {
                 + "<p class=\"buttons\">" + buttons + "</p><p><a href=\"/saml/metadata\">This service provider's metadata</a></p>");
         }
 
+        /** The policy tab. The same status {@code /live-status} and {@code /pep-status} already publish. */
+        String policyPanel(ServiceProvider sp) {
+            if (sp == null || sp.pep() == null) {
+                return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+            }
+            Map<String, Object> status = SamlPep.statusMap(sp.pep());
+            if (status == null || status.isEmpty()) {
+                return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+            }
+            return "<h2>Policy enforcement</h2><table class=\"facts\">" + pepRows(status) + "</table>";
+        }
+
+        /** Rows for the policy tab. Absent fields are skipped; a count of zero is shown. */
+        static String pepRows(Map<String, ?> status) {
+            StringBuilder rows = new StringBuilder();
+            for (String key : List.of(
+                    "name", "mode", "application", "registered", "running", "holdsPolicy",
+                    "policyCount", "syncToken", "eventStream", "eventsReceived",
+                    "decisions", "allowed", "refused", "denied", "unavailable", "lastError", "error")) {
+                if (status == null || !status.containsKey(key) || status.get(key) == null) continue;
+                rows.append("<tr><th>").append(esc(key)).append("</th><td>").append(esc(status.get(key))).append("</td></tr>");
+            }
+            return rows.toString();
+        }
+
         String eventsPanel(String base, Session session, String notice) {
             Map<String, Object> stream = receiver == null ? null : receiver.stream();
             List<?> delivered = List.of();
@@ -1133,7 +1159,7 @@ public final class Demo {
                     + "<tr><th>Delivers</th><td>" + badges + "</td></tr>";
             }
             String noticeRow = notice == null ? "" : "<p class=\"notice\">" + esc(notice) + "</p>";
-            String verify = stream == null ? "" : "<form method=\"post\" action=\"" + base + "/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>";
+            String verify = "<form method=\"post\" action=\"" + base + "/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>";
             StringBuilder items = new StringBuilder();
             for (Map<String, Object> item : session.signals) items.append(logItem(item));
             String emptyHidden = session.signals.isEmpty() ? "" : " hidden";
@@ -1183,7 +1209,8 @@ public final class Demo {
         String tabs(String base, String active, int count) {
             String shown = count == 0 ? "" : String.valueOf(count);
             return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">" + tab(base, "identity", "Identity", active)
-                + tab(base, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active) + "</nav>";
+                + tab(base, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab(base, "pep", "Policy enforcement", active) + "</nav>";
         }
 
         String tab(String base, String name, String label, String active) {

@@ -93,6 +93,10 @@ class ConcurrencyDemoTest {
                     HttpResponse<String> page = get("/u/acct-user" + me + "/", sets.get(me));
                     if (page.statusCode() != 200) return "user" + me + " got " + page.statusCode();
                     if (!page.body().contains("Signed in as user" + me + "<")) return "user" + me + " did not see their own name";
+                    if (!page.body().contains("role=\"tablist\"") || !page.body().contains(">Identity</a>")
+                            || !page.body().contains("CAEP &amp; RISC events") || !page.body().contains(">Policy enforcement</a>")) {
+                        return "user" + me + " home is missing a tab";
+                    }
                     for (int other = 0; other < users; other++) {
                         if (other != me && page.body().contains("user" + other + "@example.com")) return "user" + me + " saw user" + other;
                     }
