@@ -1370,6 +1370,7 @@ public final class Demo {
 
     static String move(String value, URI base) {
         URI parsed = URI.create(value);
+        if (parsed.getScheme() == null || parsed.getHost() == null) return value;
         String hostname = base.getHost() == null ? "" : base.getHost();
         if (hostname.contains(":")) hostname = "[" + hostname + "]";
         String netloc = hostname;
