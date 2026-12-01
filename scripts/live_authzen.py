@@ -54,7 +54,7 @@ MAVEN_BASE = os.environ.get("AUTHZEN_MAVEN_IMAGE") or "maven:3.9-eclipse-temurin
 MAVEN_IMAGE = "saml2-sp-java-authzen:maven"
 MAVEN_VOLUME = os.environ.get("AUTHZEN_MAVEN_VOLUME") or "saml2-sp-java-authzen-m2"
 CLI_IMAGE = os.environ.get("SAML_CLI_IMAGE") or "saml2-sp-java-authzen:cli"
-IYA_PEP_COMMIT = "1bcff484fec3311e4320ff3cab296fecb02c3cb4"
+IYA_PEP_COMMIT = "cb22031ddd7e9186eea225ad330fb4047edb85c6"
 PEPS = {"central": "pep-saml-azn-central", "local": "pep-saml-azn-local"}
 
 
