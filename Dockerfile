@@ -21,7 +21,7 @@ COPY scripts scripts
 COPY demo/saml.json demo/saml.json
 RUN git init /opt/iya-pep \
  && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
+ && git -C /opt/iya-pep fetch --depth 1 origin cb22031ddd7e9186eea225ad330fb4047edb85c6 \
  && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
  && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install \
  && mvn -B test
@@ -37,7 +37,7 @@ COPY demo/src demo/src
 # iya-pep is installed from the same pinned commit as the test stage.
 RUN git init /opt/iya-pep \
  && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
+ && git -C /opt/iya-pep fetch --depth 1 origin cb22031ddd7e9186eea225ad330fb4047edb85c6 \
  && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
  && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install \
  && mvn -B -DskipTests package
