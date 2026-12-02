@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml;
 
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
+import com.iyasec.pep.Pep;
+import com.iyasec.saml.pep.SamlPep;
+import com.iyasec.saml.ssf.MemorySessionIndex;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -29,8 +34,11 @@ public final class ServiceProvider {
     );
 
     public final Config.Resolved config;
-    private Metadata.IdpMetadata idp;
+    // refreshMetadata() may replace these while request threads read them, so
+    // each is published by a volatile write and read once per use.
+    private volatile Metadata.IdpMetadata idp;
     private final MemoryReplayCache replayCache;
+    private volatile Pep pep;
 
     public ServiceProvider(Config.Resolved config, Metadata.IdpMetadata idp, MemoryReplayCache replayCache) {
         this.config = config;
@@ -41,6 +49,7 @@ public final class ServiceProvider {
     public static ServiceProvider create(Map<String, Object> config, String baseDir, MemoryReplayCache replayCache) {
         ServiceProvider provider = new ServiceProvider(Config.resolveConfig(config, baseDir), null, replayCache);
         provider.refreshMetadata();
+        provider.startPep();
         return provider;
     }
 
@@ -51,6 +60,7 @@ public final class ServiceProvider {
     public static ServiceProvider fromFile(String path, Map<String, Object> overrides, MemoryReplayCache replayCache) {
         ServiceProvider provider = new ServiceProvider(Config.readConfigFile(path, overrides), null, replayCache);
         provider.refreshMetadata();
+        provider.startPep();
         return provider;
     }
 
@@ -62,9 +72,46 @@ public final class ServiceProvider {
         return Bindings.postFormHtml(action, fields, nonce, null);
     }
 
+    /**
+     * Builds and starts the embedded PEP once the identity provider's entityID
+     * (the {@code pdpUrl} default) is known. An unreachable service is retried
+     * on the PEP's own thread. The constructor does not do this.
+     */
+    private void startPep() {
+        if (config.pep == null) return;
+        String entityId = idp == null || idp.entityId == null ? "" : idp.entityId;
+        pep = SamlPep.buildAndStart(config.pep, entityId, config.entityId, config.privateKeyPem, config.ssfClientKey);
+    }
+
+    /** The embedded PEP, when the configuration has a {@code pep} section. */
+    public Pep pep() {
+        return pep;
+    }
+
+    /**
+     * Decides one access for a validated sign-in. With no {@code pep} section
+     * the answer is Unavailable: nothing here permits by default.
+     */
+    public Decision decide(SamlLogin login, Access access) {
+        if (pep == null) return SamlPep.unavailable("no pep section is configured");
+        return pep.decide(SamlPep.subjectOf(login), access);
+    }
+
+    /**
+     * {@link #decide} for the local session {@code localId} in {@code sessions}
+     * (the receiver's index). A session that ended is denied without asking.
+     */
+    public Decision decideSession(MemorySessionIndex sessions, String localId, SamlLogin login, Access access) {
+        if (sessions == null || localId == null || !sessions.contains(localId)) {
+            return SamlPep.deny("no signed-in session");
+        }
+        return decide(login, access);
+    }
+
     public Metadata.IdpMetadata idp() {
-        if (idp == null) throw new SamlError("metadata", "the identity provider's metadata has not been loaded");
-        return idp;
+        Metadata.IdpMetadata loaded = idp;
+        if (loaded == null) throw new SamlError("metadata", "the identity provider's metadata has not been loaded");
+        return loaded;
     }
 
     public Metadata.IdpMetadata refreshMetadata() {
@@ -85,8 +132,9 @@ public final class ServiceProvider {
                 throw new SamlError("metadata", "the identity provider metadata file " + source + " cannot be read", err);
             }
         }
-        idp = Metadata.readIdpMetadata(xml, config.idpEntityId);
-        return idp;
+        Metadata.IdpMetadata loaded = Metadata.readIdpMetadata(xml, config.idpEntityId);
+        idp = loaded;
+        return loaded;
     }
 
     public String metadata() {

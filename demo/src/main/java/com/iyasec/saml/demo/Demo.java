@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml.demo;
 
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
 import com.iyasec.saml.Caught;
 import com.iyasec.saml.Json;
 import com.iyasec.saml.SamlError;
 import com.iyasec.saml.SamlLogin;
 import com.iyasec.saml.ServiceProvider;
+import com.iyasec.saml.pep.SamlPep;
 import com.iyasec.saml.ssf.Events;
+import com.iyasec.saml.ssf.MemorySessionIndex;
 import com.iyasec.saml.ssf.SignalEvent;
 import com.iyasec.saml.ssf.SignalsReceiver;
 import com.sun.net.httpserver.Headers;
@@ -58,6 +62,7 @@ public final class Demo {
         "post", "HTTP-POST", "redirect", "HTTP-Redirect", "artifact", "HTTP-Artifact");
     private static final int SESSION_MS = 8 * 3600_000;
     private static final int MAX_SESSIONS = 10_000;
+    private static final int PENDING_SECONDS = 600;
     private static final int MAX_BODY = 512 * 1024;
     private static final int LOG_SIZE = 25;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -185,6 +190,7 @@ public final class Demo {
         final byte[] secret;
         final byte[] styles;
         final byte[] appJs;
+        final byte[] menuJs;
         final Map<String, Object> file;
         final boolean signalsOff;
         final Map<String, Object> ssf;
@@ -193,7 +199,12 @@ public final class Demo {
         final Map<String, List<String>> accountSets = new LinkedHashMap<>();
         final Map<String, Set<Stream>> listeners = new LinkedHashMap<>();
         final Map<String, String> verificationsAsked = new LinkedHashMap<>();
+        // Each browser's sign-in attempt (the saml_pending cookie's "attempt")
+        // that has already produced a session, until that cookie would have
+        // expired. Read and written only under state.
+        final Map<String, Long> finishedAttempts = new LinkedHashMap<>();
         ServiceProvider provider;
+        final MemorySessionIndex tracked = new MemorySessionIndex();
         volatile SignalsReceiver receiver;
         volatile String receiverState;
         final List<Map<String, String>> liveEvents = new CopyOnWriteArrayList<>();
@@ -209,6 +220,7 @@ public final class Demo {
             Path here = Path.of("demo");
             this.styles = Files.readAllBytes(here.resolve("public").resolve("styles.css"));
             this.appJs = Files.readAllBytes(here.resolve("public").resolve("app.js"));
+            this.menuJs = Files.readAllBytes(here.resolve("public").resolve("menu.js"));
             this.file = readFile();
             this.signalsOff = Boolean.FALSE.equals(file.get("signals"));
             Map<String, Object> block = asMap(file.get("ssf"));
@@ -217,6 +229,20 @@ public final class Demo {
             this.receiverState = signalsOff
                 ? "not configured (signals are off)"
                 : ssf != null ? "starting" : "not configured (no ssf block in the configuration file)";
+        }
+
+        /** Binds 127.0.0.1 and returns. The tests use a port of 0. {@link #serve()} keeps the public bind. */
+        HttpServer listen() throws IOException {
+            secureFromConfig();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", options.port), 0);
+            server.createContext("/", this::handle);
+            server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "saml2-sp-demo");
+                thread.setDaemon(true);
+                return thread;
+            }));
+            server.start();
+            return server;
         }
 
         void serve() throws IOException {
@@ -284,6 +310,10 @@ public final class Demo {
                 send(exchange, 200, appJs, Map.of("content-type", "text/javascript; charset=utf-8", "cache-control", "max-age=300"), null, started);
                 return;
             }
+            if ("/menu.js".equals(path)) {
+                send(exchange, 200, menuJs, Map.of("content-type", "text/javascript; charset=utf-8", "cache-control", "max-age=300"), null, started);
+                return;
+            }
             Matcher scoped = ACCOUNT.matcher(path);
             Held here = scoped.matches() ? accountOf(cookieHeader(exchange), scoped.group(1)) : null;
             String sub = scoped.matches() ? (scoped.group(2) == null || scoped.group(2).isEmpty() ? "/" : scoped.group(2)) : null;
@@ -346,9 +376,10 @@ public final class Demo {
                     dropProvider();
                     problem = "The service provider is not configured yet: " + messageOf(err) + ". Run the setup script (python scripts/configure_iya_sts.py).";
                 }
-                String tab = "events".equals(first(query, "tab")) ? "events" : "identity";
+                String asked = first(query, "tab");
+                String tab = "events".equals(asked) || "pep".equals(asked) ? asked : "identity";
                 String verify = first(query, "verify");
-                String notice = "sent".equals(verify) ? "Verification event requested; it shows in the log within a few seconds."
+                String notice = "sent".equals(verify) ? "A verification event was requested; it appears below when the transmitter sends it."
                     : "failed".equals(verify) ? "The identity provider refused the verification request; see the demo's log." : null;
                 String gone = query.containsKey("gone") ? "The account you opened is no longer signed in here." : null;
                 Map<String, String> headers = new LinkedHashMap<>();
@@ -390,7 +421,7 @@ public final class Demo {
             }
             if (here != null && "/logout".equals(sub) && "POST".equals(method)) {
                 synchronized (state) { endSession(here.sid); }
-                if (receiver != null) receiver.untrack(here.sid);
+                dropTracked(here.sid);
                 tell(here.sid, "signed-out", Map.of());
                 redirect(exchange, "/", 303, null, started);
                 return;
@@ -399,13 +430,101 @@ public final class Demo {
                 List<Held> all = accountsOfSet(cookies(exchange).get("aset"));
                 for (Held item : all) {
                     synchronized (state) { endSession(item.sid); }
-                    if (receiver != null) receiver.untrack(item.sid);
+                    dropTracked(item.sid);
                     tell(item.sid, "signed-out", Map.of());
                 }
                 redirect(exchange, "/", 303, List.of(cookie("aset", "", "/", 0, "Lax")), started);
                 return;
             }
+            if ("/attribute-protected".equals(path) || orderId(path) != null) {
+                protect(exchange, path, method, started);
+                return;
+            }
+            if ("/pep-status".equals(path) && "GET".equals(method)) {
+                pepStatus(exchange, started);
+                return;
+            }
             send(exchange, 404, page("Not found", "<h1>Not found</h1>").getBytes(StandardCharsets.UTF_8), null, null, started);
+        }
+
+        /** The order id of {@code /orders/<id>}, or null when the path is not one order. */
+        String orderId(String path) {
+            if (path == null || !path.startsWith("/orders/")) return null;
+            String id = path.substring("/orders/".length());
+            if (id.isEmpty() || id.contains("/")) return null;
+            return id;
+        }
+
+        /**
+         * A page the embedded PEP protects. No sign-in is 401. A Deny, an
+         * Unavailable decision, or no service provider to ask is 403.
+         */
+        void protect(HttpExchange exchange, String path, String method, boolean[] started) throws Exception {
+            Held held = current(exchange);
+            if (held == null) {
+                send(exchange, 401, page("Sign in", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>").getBytes(StandardCharsets.UTF_8), null, null, started);
+                return;
+            }
+            ServiceProvider sp;
+            try {
+                sp = serviceProvider();
+            } catch (Exception err) {
+                Caught.error(err);
+                send(exchange, 403, page("Forbidden", "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for: the service provider is not configured: "
+                    + esc(messageOf(err)) + "</p>", held.session.login).getBytes(StandardCharsets.UTF_8), signedInHeaders(), null, started);
+                return;
+            }
+            boolean attribute = "/attribute-protected".equals(path);
+            String action = attribute || "GET".equals(method) ? "read" : "write";
+            String type = attribute ? "attribute-protected" : "order";
+            String id = attribute ? "attr1" : orderId(path);
+            SamlLogin login = held.session.login;
+            Decision decision = sp.decideSession(tracked, held.sid, login, Access.of(action, type, id));
+            String note = "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: it is not in your SAML assertion.</small></p>";
+            String html;
+            if (decision.isPermit()) {
+                html = attribute
+                    ? page("Attribute-protected", "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + note, login)
+                    : page("Order", "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>", login);
+            } else if (decision.kind() == Decision.Kind.DENY) {
+                html = attribute
+                    ? page("Forbidden", "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(decision.why()) + "</p>" + note, login)
+                    : page("Forbidden", "<h1>Not allowed</h1><p>The PEP denied <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(decision.why()) + "</p>", login);
+            } else {
+                String why = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + esc(decision.why()) + "</p>" + (attribute ? note : "");
+                html = page("Forbidden", why, login);
+            }
+            send(exchange, decision.httpStatus(), html.getBytes(StandardCharsets.UTF_8), signedInHeaders(), null, started);
+        }
+
+        void pepStatus(HttpExchange exchange, boolean[] started) throws Exception {
+            if (current(exchange) == null) {
+                send(exchange, 401, Json.stringify(Map.of("signedIn", false)).getBytes(StandardCharsets.UTF_8),
+                    Map.of("content-type", "application/json", "cache-control", "no-store"), null, started);
+                return;
+            }
+            Object pep = null;
+            try {
+                ServiceProvider sp = serviceProvider();
+                if (sp.pep() != null) pep = SamlPep.statusMap(sp.pep());
+            } catch (Exception err) {
+                Caught.warn(err);
+                pep = Map.of("error", "the service provider is not configured");
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("pep", pep);
+            send(exchange, 200, Json.stringify(body).getBytes(StandardCharsets.UTF_8),
+                Map.of("content-type", "application/json", "cache-control", "no-store"), null, started);
+        }
+
+        Held current(HttpExchange exchange) {
+            List<Held> accounts = accountsOfSet(cookies(exchange).get("aset"));
+            return accounts.isEmpty() ? null : accounts.get(0);
+        }
+
+        void dropTracked(String sid) {
+            if (receiver != null) receiver.untrack(sid);
+            else tracked.remove(sid);
         }
 
         void liveStatus(HttpExchange exchange, boolean[] started) throws IOException {
@@ -416,7 +535,8 @@ public final class Demo {
                 for (Session session : sessions.values()) {
                     if (session.expires <= now) continue;
                     signedIn = true;
-                    String name = session.login.nameId;
+                    String name = session.login.username();
+                    if (name == null || name.isEmpty()) name = session.login.nameId;
                     if (subject == null && name != null && !name.isEmpty()) subject = name;
                 }
             }
@@ -425,6 +545,15 @@ public final class Demo {
             body.put("subject", subject);
             body.put("receiver", receiverState == null ? "" : receiverState);
             body.put("events", new ArrayList<>(liveEvents));
+            if (file.get("pep") instanceof Map<?, ?>) {
+                try {
+                    ServiceProvider sp = serviceProvider();
+                    body.put("pep", sp.pep() == null ? null : SamlPep.statusMap(sp.pep()));
+                } catch (Exception err) {
+                    Caught.warn(err);
+                    body.put("pep", Map.of("error", "the service provider is not configured"));
+                }
+            }
             send(exchange, 200, Json.stringify(body).getBytes(StandardCharsets.UTF_8),
                 Map.of("content-type", "application/json"), null, started);
         }
@@ -482,7 +611,7 @@ public final class Demo {
             options.relayState = "/";
             options.nonce = nonce;
             options.responseBinding = responseBinding;
-            options.forceAuthn = add || again != null;
+            options.forceAuthn = add || again != null || "1".equals(first(query, "force"));
             if (again != null) {
                 options.subjectHint = again.session.login.nameId;
                 options.subjectHintFormat = again.session.login.nameIdFormat == null || again.session.login.nameIdFormat.isEmpty()
@@ -502,12 +631,18 @@ public final class Demo {
             if (ids.size() > 3) ids = new ArrayList<>(ids.subList(0, 3));
             Map<String, Object> pendingBody = new LinkedHashMap<>();
             pendingBody.put("ids", ids);
+            // One attempt per browser while a sign-in is pending: a second
+            // /login before the first finishes keeps the first's, so however
+            // many sign-ins this browser starts at once, one of them makes its
+            // session and the rest are discarded (see join).
+            pendingBody.put("attempt", previous != null && previous.get("attempt") instanceof String earlier && !earlier.isEmpty()
+                ? earlier : b64(random(18)));
             String setNow = jar.get("aset");
             synchronized (state) {
                 if (setNow != null && accountSets.containsKey(setNow)) pendingBody.put("set", setNow);
             }
             String acsPath = acsPath(sp);
-            String pending = cookie("saml_pending", sealed(pendingBody), acsPath, 600, "None");
+            String pending = cookie("saml_pending", sealed(pendingBody), acsPath, PENDING_SECONDS, "None");
             if ("redirect".equals(request.binding)) {
                 redirect(exchange, request.url, 302, List.of(pending), started);
                 return;
@@ -542,30 +677,23 @@ public final class Demo {
                 long cap = login.sessionNotOnOrAfter == null ? Long.MAX_VALUE : login.sessionNotOnOrAfter.toEpochMilli();
                 long until = Math.min(now + SESSION_MS, cap);
                 String oldSet = pending.get("set") instanceof String text && !text.isEmpty() ? text : cookies(exchange).get("aset");
-                List<Held> accounts = accountsOfSet(oldSet);
-                Held existing = null;
-                for (Held item : accounts) {
-                    if (samePerson(item.session.login, login)) { existing = item; break; }
+                String attempt = pending.get("attempt") instanceof String text && !text.isEmpty() ? text : null;
+                Joined joined = join(attempt, oldSet, sid, login, until);
+                if (joined == null) {
+                    System.out.println("sign-in of " + login.nameId + " discarded: another sign-in this browser started at the same time finished first");
+                    redirect(exchange, "/", 303, List.of(clear), started);
+                    return;
                 }
-                String account = existing != null ? existing.session.account : b64(random(9));
+                Held existing = joined.replaced;
                 if (existing != null) {
-                    synchronized (state) { endSession(existing.sid); }
-                    if (receiver != null) receiver.untrack(existing.sid);
+                    dropTracked(existing.sid);
                     tell(existing.sid, "replaced", Map.of());
                 }
-                String setId = b64(random(32));
-                List<String> order = new ArrayList<>();
-                for (Held item : accounts) order.add(existing != null && item.sid.equals(existing.sid) ? sid : item.sid);
-                if (existing == null) order.add(sid);
-                synchronized (state) {
-                    if (oldSet != null) accountSets.remove(oldSet);
-                    accountSets.put(setId, order);
-                    for (String item : order) {
-                        if (!item.equals(sid) && sessions.containsKey(item)) sessions.get(item).setId = setId;
-                    }
-                    sessions.put(sid, new Session(login, account, until, setId));
-                }
+                String setId = joined.setId;
+                List<String> order = joined.order;
+                String account = joined.account;
                 if (receiver != null) receiver.track(sid, login, Instant.ofEpochMilli(until));
+                else tracked.add(MemorySessionIndex.trackedFrom(sid, login, null, Instant.ofEpochMilli(until)));
                 System.out.println("signed in " + login.nameId + " by " + login.binding + " (assertion " + login.assertionId + "); " + order.size() + " account(s) in this browser");
                 long longest = until;
                 synchronized (state) {
@@ -579,6 +707,48 @@ public final class Demo {
                 System.out.println("sign-in refused: " + what);
                 send(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p class=\"problem\">" + esc(what) + "</p><p><a href=\"/\">Start again</a></p>").getBytes(StandardCharsets.UTF_8),
                     null, List.of(clear), started);
+            }
+        }
+
+        /** The browser's account set after {@code sid} signs in. */
+        record Joined(String setId, String account, List<String> order, Held replaced) {}
+
+        /**
+         * Records the new session {@code sid} and the browser's account set
+         * after it, in one critical section, so two sign-ins finishing at once
+         * cannot each rebuild from the same old set and drop the other's
+         * account. Several sign-ins one browser started at once share one
+         * {@code attempt} (the saml_pending cookie): the first to finish makes
+         * its session and the rest get null, make none, and leave the browser's
+         * set as the first left it.
+         */
+        Joined join(String attempt, String oldSet, String sid, SamlLogin login, long until) {
+            synchronized (state) {
+                long now = System.currentTimeMillis();
+                if (attempt != null) {
+                    finishedAttempts.values().removeIf(expires -> expires <= now);
+                    if (finishedAttempts.containsKey(attempt)) return null;
+                    if (finishedAttempts.size() >= MAX_SESSIONS) finishedAttempts.remove(finishedAttempts.keySet().iterator().next());
+                    finishedAttempts.put(attempt, now + PENDING_SECONDS * 1000L);
+                }
+                List<Held> accounts = accountsOfSet(oldSet);
+                Held existing = null;
+                for (Held item : accounts) {
+                    if (samePerson(item.session.login, login)) { existing = item; break; }
+                }
+                String account = existing != null ? existing.session.account : b64(random(9));
+                if (existing != null) endSession(existing.sid);
+                String setId = b64(random(32));
+                List<String> order = new ArrayList<>();
+                for (Held item : accounts) order.add(existing != null && item.sid.equals(existing.sid) ? sid : item.sid);
+                if (existing == null) order.add(sid);
+                if (oldSet != null) accountSets.remove(oldSet);
+                accountSets.put(setId, order);
+                for (String item : order) {
+                    if (!item.equals(sid) && sessions.containsKey(item)) sessions.get(item).setId = setId;
+                }
+                sessions.put(sid, new Session(login, account, until, setId));
+                return new Joined(setId, account, order, existing);
             }
         }
 
@@ -630,8 +800,13 @@ public final class Demo {
             if (ssf == null || receiver != null) return;
             Map<String, String> tls = new LinkedHashMap<>();
             if (sp.config.idpCa != null) tls.put("ca", sp.config.idpCa);
-            tls.put("cert", sp.config.certificatePem);
-            tls.put("key", sp.config.privateKeyPem);
+            if (sp.config.ssfClientKey != null) {
+                tls.put("cert", sp.config.ssfClientCertificate);
+                tls.put("key", sp.config.ssfClientKey);
+            } else {
+                tls.put("cert", sp.config.certificatePem);
+                tls.put("key", sp.config.privateKeyPem);
+            }
             int interval = 5000;
             if (ssf.get("pollIntervalMs") instanceof Number number && number.intValue() != 0) interval = number.intValue();
             SignalsReceiver built = new SignalsReceiver(String.valueOf(ssf.get("transmitter")), (ids, event) -> {
@@ -649,7 +824,9 @@ public final class Demo {
                     tell(sid, "signed-out", data);
                 }
                 System.out.println("ssf: " + shortType(event.type) + " ended " + ids.size() + " local session(s)");
-            }).tls(tls).description("saml2-sp demo (" + sp.config.entityId + ")").pollIntervalMs(interval);
+            }).tls(tls).sessionIndex(tracked).addSubjects(SignalsReceiver.addSubjectsSetting(ssf))
+                .description("saml2-sp demo (" + sp.config.entityId + ")").pollIntervalMs(interval);
+            if (sp.pep() != null) built.pep(sp.pep());
             built.on("*", this::onEvent);
             receiver = built;
             Thread thread = new Thread(() -> {
@@ -721,34 +898,41 @@ public final class Demo {
             endUnmatchedRevocation(event);
         }
 
-        /** iya-sts's CAEP session id is not the assertion SessionIndex, so a session-revoked event does not match this demo's one session. */
+        /**
+         * iya-sts's CAEP session id is not the assertion SessionIndex, so a
+         * session-revoked event can match no tracked session by IdP session.
+         * It then ends the local sessions of the person or email the event
+         * names, and no one else's: with several people signed in, ending a
+         * session the event is not about would sign out the wrong person.
+         */
         void endUnmatchedRevocation(SignalEvent event) {
             if (!Events.EVENT.get("session_revoked").equals(event.type)) return;
             if (event.ended || (event.sessions != null && !event.sessions.isEmpty())) return;
-            String caepSession = event.subject == null ? null : event.subject.get("idpSession");
-            String sid;
-            String sessionIndex;
-            synchronized (state) {
-                if (sessions.size() != 1) return;
-                sid = sessions.keySet().iterator().next();
-                Session found = sessions.get(sid);
-                if (found == null) return;
-                sessionIndex = found.login.sessionIndex;
+            Map<String, String> subject = event.subject == null ? Map.of() : event.subject;
+            java.util.Set<String> matched = new java.util.LinkedHashSet<>();
+            String person = subject.get("person");
+            String email = subject.get("email");
+            if (person != null && !person.isEmpty()) matched.addAll(tracked.byPerson(person));
+            if (email != null && !email.isEmpty()) matched.addAll(tracked.byEmail(email));
+            if (matched.isEmpty()) {
+                System.out.println("ssf: a session-revoked event matched no local session; nothing ended");
+                return;
             }
-            if (java.util.Objects.equals(sessionIndex, caepSession)) return;
-            synchronized (state) { endSession(sid); }
-            if (receiver != null) receiver.untrack(sid);
             Object reason = null;
             if (event.payload != null) {
                 if (event.payload.get("reason_user") != null) reason = event.payload.get("reason_user");
                 else if (event.payload.containsKey("reason_admin")) reason = event.payload.get("reason_admin");
                 else reason = event.payload.get("reason");
             }
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("type", shortType(event.type));
-            data.put("reason", reason);
-            tell(sid, "signed-out", data);
-            System.out.println("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session");
+            for (String sid : matched) {
+                synchronized (state) { endSession(sid); }
+                dropTracked(sid);
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("type", shortType(event.type));
+                data.put("reason", reason);
+                tell(sid, "signed-out", data);
+            }
+            System.out.println("ssf: the assertion SessionIndex is not the CAEP session id; ended " + matched.size() + " local session(s) of the person the event names");
         }
 
         void logFor(String sid, Map<String, Object> entry) {
@@ -800,21 +984,20 @@ public final class Demo {
 
         List<Held> accountsOfSet(String setId) {
             List<Held> out = new ArrayList<>();
-            List<String> expired = new ArrayList<>();
             long now = System.currentTimeMillis();
             synchronized (state) {
                 for (String sid : new ArrayList<>(accountSets.getOrDefault(setId, List.of()))) {
                     Session found = sessions.get(sid);
                     if (found == null) continue;
                     if (found.expires <= now) {
+                        // Expiry drops the cookie session only. Remove Subject is for
+                        // sign-out and an ending event, not a session that merely lapses.
                         endSession(sid);
-                        expired.add(sid);
                         continue;
                     }
                     out.add(new Held(sid, found));
                 }
             }
-            for (String sid : expired) if (receiver != null) receiver.untrack(sid);
             return out;
         }
 
@@ -889,21 +1072,24 @@ public final class Demo {
                 String encrypted = login.encrypted
                     ? "arrived encrypted (EncryptedAssertion), decrypted with this service provider's key"
                     : "arrived in clear";
+                String binding = login.binding == null ? "" : login.binding;
                 String identity = "<table class=\"facts\"><tr><th>NameID</th><td>" + esc(login.nameId) + "<br><small>" + esc(login.nameIdFormat)
                     + "</small></td></tr><tr><th>Identity provider</th><td>" + esc(login.issuer) + "</td></tr><tr><th>Response binding</th><td>"
-                    + esc(BINDING_LABEL.getOrDefault(login.binding, login.binding == null ? "" : login.binding)) + "</td></tr><tr><th>Authenticated</th><td>"
+                    + esc(BINDING_LABEL.getOrDefault(binding, binding)) + "</td></tr><tr><th>Authenticated</th><td>"
                     + esc(instant) + "<br><small>" + esc(login.authnContextClassRef) + "</small></td></tr><tr><th>Session index</th><td>"
                     + esc(login.sessionIndex) + "</td></tr><tr><th>Assertion</th><td>" + esc(login.assertionId) + "<br><small>" + encrypted
                     + "; signature verified</small></td></tr></table><h2>Attributes</h2>"
                     + (rows.length() == 0 ? "<p>The identity provider released no attributes.</p>" : "<table class=\"facts\">" + rows + "</table>");
                 int count = session.signals.size();
                 int last = session.signals.isEmpty() ? 0 : ((Number) session.signals.get(0).get("id")).intValue();
-                String panel = "events".equals(tab) ? eventsPanel(base, session, notice) : identity;
+                String panel = "events".equals(tab) ? eventsPanel(base, session, notice) : "pep".equals(tab) ? policyPanel(sp) : identity;
                 String goneRow = gone == null ? "" : "<p class=\"notice\">" + esc(gone) + "</p>";
-                return page("Signed in", "<h1>Signed in as " + esc(login.nameId) + "</h1>" + accountBar(accounts, session) + goneRow
+                return page("Signed in", "<h1>Signed in as " + esc(displayName(login)) + "</h1>"
+                    + "<p><a href=\"/attribute-protected\">Attribute-protected</a> · <a href=\"/orders/42\">Order 42</a></p>"
+                    + accountBar(accounts, session) + goneRow
                     + tabs(base, tab, count) + "<p id=\"signal-banner\" class=\"problem\" hidden></p><p id=\"signal-toast\" class=\"notice\" hidden></p>"
                     + "<div role=\"tabpanel\" id=\"panel\" data-base=\"" + base + "\" data-tab=\"" + tab + "\" data-last-id=\"" + last + "\">" + panel
-                    + "</div><form method=\"post\" action=\"" + base + "/logout\" class=\"inline\"><button type=\"submit\">Sign out of this account</button></form><script src=\"/app.js\"></script>");
+                    + "</div><form method=\"post\" action=\"" + base + "/logout\" class=\"inline\"><button type=\"submit\">Sign out of this account</button></form><script src=\"/app.js\"></script>", login);
             }
             String requestBinding = "(configuration not loaded)";
             String entity = "the identity provider";
@@ -921,7 +1107,187 @@ public final class Demo {
             return page("Sign in", "<h1>Sign in with SAML 2.0</h1>" + problemRow
                 + "<p>Service provider-initiated single sign-on: this application sends a <strong>signed</strong> AuthnRequest on <strong>"
                 + esc(requestBinding) + "</strong> to " + esc(entity) + ", and asks for the Response on the binding you pick.</p>"
+                + "<p class=\"buttons\"><a class=\"button primary\" href=\"/login\">Sign in with SAML 2.0</a></p>"
                 + "<p class=\"buttons\">" + buttons + "</p><p><a href=\"/saml/metadata\">This service provider's metadata</a></p>");
+        }
+
+        /** The policy tab. The same status {@code /live-status} and {@code /pep-status} already publish. */
+        String policyPanel(ServiceProvider sp) {
+            if (sp == null || sp.pep() == null) {
+                return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+            }
+            Map<String, Object> status = SamlPep.statusMap(sp.pep());
+            if (status == null || status.isEmpty()) {
+                return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+            }
+            return "<h2>Policy enforcement</h2>" + pepRows(status);
+        }
+
+        /** Four panes from the full PEP status. Denied is {@code refused}, not refused plus unavailable. */
+        static String pepRows(Map<String, ?> status) {
+            if (status == null) return "";
+            StringBuilder out = new StringBuilder();
+            String problem = problemText(status.get("lastError"));
+            if (problem == null) problem = problemText(status.get("error"));
+            if (problem != null) {
+                out.append("<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">")
+                    .append(esc(problem)).append("</p></details>");
+            }
+            boolean local = localMode(status.get("mode"));
+            out.append(pane("pep-decisions", "Decisions", decisionRows(status, local)));
+            out.append(pane("pep-cached-policy", "Cached policy", cachedPolicyRows(status, local)));
+            out.append(pane("pep-the-pep", "The PEP", thePepRows(status)));
+            out.append(pane("pep-control-plane", "Control plane", controlRows(status)));
+            return out.toString();
+        }
+
+        private static String decisionRows(Map<String, ?> status, boolean local) {
+            StringBuilder rows = new StringBuilder();
+            fact(rows, "Decisions", plain(status.get("decisions")));
+            fact(rows, "Allowed", plain(status.get("allowed")));
+            fact(rows, "Denied", plain(status.get("refused")));
+            fact(rows, "Unavailable (no decision; refused)", plain(status.get("unavailable")));
+            fact(rows, "Stopped by an obligation", plain(status.get("undischargeable")));
+            fact(rows, "Mean time per decision", micros(status.get("meanDecisionMicros")));
+            fact(rows, "Slowest decision", micros(status.get("maxDecisionMicros")));
+            if (!local) fact(rows, "Permit cache", plain(status.get("permitCacheEntries")) + " held, " + plain(status.get("permitCacheHits")) + " answered from it");
+            return rows.toString();
+        }
+
+        private static String cachedPolicyRows(Map<String, ?> status, boolean local) {
+            StringBuilder rows = new StringBuilder();
+            fact(rows, "Policies held", local ? plain(status.get("policyCount")) : "— (central mode: iya-sts decides)");
+            fact(rows, "Last policy update", ago(status.get("sincePolicyUpdate")));
+            fact(rows, "Last pull (changed or not)", ago(status.get("sinceLastPull")));
+            fact(rows, "Next scheduled pull", ahead(status.get("untilNextPull")));
+            fact(rows, "Pulls", plain(status.get("pulls")) + " (" + plain(status.get("pullsChanged")) + " brought changes, " + plain(status.get("pullFailures")) + " failed)");
+            fact(rows, "Policy-change events", plain(status.get("eventsReceived")) + " acted on, " + plain(status.get("eventsIgnored")) + " for another PEP; last " + ago(status.get("sinceLastEvent")));
+            fact(rows, "Catalogue claims sent", plain(status.get("catalogueSubjectProperties")));
+            if (local) fact(rows, "Policy set version", plain(status.get("syncToken")));
+            fact(rows, "Catalogue version", plain(status.get("catalogueToken")));
+            return rows.toString();
+        }
+
+        private static String thePepRows(Map<String, ?> status) {
+            StringBuilder rows = new StringBuilder();
+            fact(rows, "Name", plain(status.get("name")));
+            fact(rows, "Mode", modeLabel(status.get("mode")));
+            fact(rows, "Application", plain(status.get("application")));
+            fact(rows, "iya-sts", plain(status.get("pdpUrl")));
+            fact(rows, "Registered", plain(status.get("registered")));
+            fact(rows, "Running", runningText(status));
+            fact(rows, "Policy-change events on the stream", streamLabel(status.get("eventStream")));
+            fact(rows, "Protocol version", plain(status.get("protocolVersion")));
+            fact(rows, "Key thumbprint", plain(status.get("keyThumbprint")));
+            return rows.toString();
+        }
+
+        private static String controlRows(Map<String, ?> status) {
+            StringBuilder rows = new StringBuilder();
+            fact(rows, "Heartbeats", plain(status.get("heartbeats")) + " (" + plain(status.get("heartbeatFailures")) + " failed)");
+            fact(rows, "Last heartbeat", ago(status.get("sinceLastHeartbeat")));
+            fact(rows, "Next heartbeat", ahead(status.get("untilNextHeartbeat")));
+            fact(rows, "Registrations", plain(status.get("registrations")));
+            fact(rows, "Decision records", plain(status.get("recordsQueued")) + " queued, " + plain(status.get("recordsShipped")) + " sent, " + plain(status.get("recordsDropped")) + " dropped");
+            return rows.toString();
+        }
+
+        private static String pane(String id, String title, String rows) {
+            return "<details class=\"card pane\" id=\"" + id + "\" open><summary><h2>" + esc(title) + "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+        }
+
+        private static void fact(StringBuilder rows, String label, String value) {
+            rows.append("<tr><th>").append(esc(label)).append("</th><td>").append(esc(value)).append("</td></tr>");
+        }
+
+        private static String runningText(Map<String, ?> status) {
+            String up = ahead(status.get("uptime"));
+            if (up.startsWith("in ")) up = up.substring(3);
+            return plain(status.get("running")) + " (up " + up + ")";
+        }
+
+        /** Mode or an event stream: a string, or an object whose name or value is that string. */
+        private static String rawName(Object value) {
+            if (value == null) return null;
+            if (value instanceof String text) return text;
+            if (value instanceof Map<?, ?> map) {
+                Object name = map.get("name");
+                if (name == null) name = map.get("value");
+                if (name instanceof String text && !text.isEmpty()) return text;
+                return null;
+            }
+            return String.valueOf(value);
+        }
+
+        private static String modeLabel(Object value) {
+            String raw = rawName(value);
+            if (raw == null || raw.isEmpty()) return "—";
+            if ("local".equalsIgnoreCase(raw)) return "local";
+            if ("central".equalsIgnoreCase(raw)) return "central";
+            return raw;
+        }
+
+        private static boolean localMode(Object value) {
+            return "local".equals(modeLabel(value));
+        }
+
+        private static String streamLabel(Object value) {
+            String raw = rawName(value);
+            if (raw == null || raw.isEmpty()) return "—";
+            String lower = raw.toLowerCase(Locale.ROOT);
+            if ("none".equals(lower) || "requested".equals(lower) || "excluded".equals(lower) || "down".equals(lower)) return lower;
+            return raw;
+        }
+
+        private static String problemText(Object value) {
+            if (!(value instanceof String text) || text.isEmpty()) return null;
+            return text;
+        }
+
+        private static String plain(Object value) {
+            if (value == null) return "—";
+            if (value instanceof Boolean flag) return flag ? "yes" : "no";
+            if (value instanceof String text) return text.isEmpty() ? "—" : text;
+            if (value instanceof Number number) {
+                double n = number.doubleValue();
+                if (!Double.isNaN(n) && !Double.isInfinite(n) && n == Math.rint(n) && n >= Long.MIN_VALUE && n <= Long.MAX_VALUE) {
+                    return Long.toString(number.longValue());
+                }
+                return String.valueOf(value);
+            }
+            String named = rawName(value);
+            return named == null || named.isEmpty() ? "—" : named;
+        }
+
+        private static String micros(Object value) {
+            if (!(value instanceof Number number)) return "—";
+            long m = number.longValue();
+            if (m >= 1000) return String.format(Locale.ROOT, "%.1f ms", m / 1000.0);
+            return m + " µs";
+        }
+
+        private static String ago(Object value) {
+            return span(value, true);
+        }
+
+        private static String ahead(Object value) {
+            return span(value, false);
+        }
+
+        /** Milliseconds as a duration. Zero in the past is {@code just now}; zero ahead is {@code now}. */
+        private static String span(Object value, boolean ago) {
+            if (!(value instanceof Number number)) return "—";
+            double n = number.doubleValue();
+            if (Double.isNaN(n) || Double.isInfinite(n)) return "—";
+            long ms = number.longValue();
+            if (ms < 0) ms = 0;
+            long seconds = ms / 1000;
+            if (seconds == 0) return ago ? "just now" : "now";
+            String text;
+            if (seconds < 120) text = seconds + " s";
+            else if (seconds < 7200) text = (seconds / 60) + " min " + (seconds % 60) + " s";
+            else text = (seconds / 3600) + " h " + ((seconds % 3600) / 60) + " min";
+            return ago ? text + " ago" : "in " + text;
         }
 
         String eventsPanel(String base, Session session, String notice) {
@@ -947,7 +1313,7 @@ public final class Demo {
                     + "<tr><th>Delivers</th><td>" + badges + "</td></tr>";
             }
             String noticeRow = notice == null ? "" : "<p class=\"notice\">" + esc(notice) + "</p>";
-            String verify = stream == null ? "" : "<form method=\"post\" action=\"" + base + "/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>";
+            String verify = "<form method=\"post\" action=\"" + base + "/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>";
             StringBuilder items = new StringBuilder();
             for (Map<String, Object> item : session.signals) items.append(logItem(item));
             String emptyHidden = session.signals.isEmpty() ? "" : " hidden";
@@ -997,7 +1363,8 @@ public final class Demo {
         String tabs(String base, String active, int count) {
             String shown = count == 0 ? "" : String.valueOf(count);
             return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">" + tab(base, "identity", "Identity", active)
-                + tab(base, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active) + "</nav>";
+                + tab(base, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab(base, "pep", "Policy enforcement", active) + "</nav>";
         }
 
         String tab(String base, String name, String label, String active) {
@@ -1005,10 +1372,59 @@ public final class Demo {
             return "<a class=\"page-tab\" role=\"tab\" href=\"" + base + "/?tab=" + name + "\" aria-selected=\"" + name.equals(active) + "\"" + current + ">" + label + "</a>";
         }
 
+        static final String SIGNED_IN_CSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+        Map<String, String> signedInHeaders() {
+            return Map.of("content-security-policy", SIGNED_IN_CSP);
+        }
+
         String page(String title, String body) {
+            return page(title, body, null);
+        }
+
+        /** A page. A signed-in person gets the top bar: the page links and the account menu. */
+        String page(String title, String body, SamlLogin who) {
+            String nav = who == null ? "" : siteNav();
+            String menu = who == null ? "" : userMenu(who);
+            String script = who == null ? "" : "<script src=\"/menu.js\" defer></script>";
             return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>"
-                + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">saml2-sp demo</a></header><main>\n"
-                + body + "\n</main><footer>A traditional web application signing in with SAML 2.0.</footer></body>\n</html>\n";
+                + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header class=\"topbar\"><a href=\"/\">saml2-sp demo</a>"
+                + nav + menu + "</header><main>\n" + body + "\n</main><footer>A traditional web application signing in with SAML 2.0.</footer>"
+                + script + "</body>\n</html>\n";
+        }
+
+        String siteNav() {
+            return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a><a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
+        }
+
+        String userMenu(SamlLogin login) {
+            String name = displayName(login);
+            String initial = "?";
+            for (int index = 0; index < name.length(); index++) {
+                char c = name.charAt(index);
+                if (Character.isLetterOrDigit(c)) {
+                    initial = String.valueOf(Character.toUpperCase(c));
+                    break;
+                }
+            }
+            String detail = "";
+            for (String attribute : List.of("displayName", "urn:oid:2.16.840.1.113730.3.1.241", "cn", "urn:oid:2.5.4.3", "mail", "email")) {
+                String value = firstAttribute(login, attribute);
+                if (value != null && !value.isEmpty() && !value.equals(name)) {
+                    detail = "<span class=\"muted small\">" + esc(value) + "</span>";
+                    break;
+                }
+            }
+            String shown = esc(name);
+            return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial)
+                + "</span><span class=\"menu-name\" title=\"" + shown + "\">" + shown + "</span><span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<div class=\"menu-row static\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial) + "</span><span class=\"menu-who\"><span>" + shown + "</span>" + detail + "</span></div>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<a class=\"menu-row\" role=\"menuitem\" href=\"/login?force=1\"><span class=\"avatar plus\" aria-hidden=\"true\">+</span>Sign in with another account</a>"
+                + "<p class=\"muted small menu-note\">The identity provider asks who you are (ForceAuthn), even if it already knows. This demo keeps the accounts in this browser; another account is added beside this one.</p>"
+                + "<div class=\"menu-sep\"></div>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out " + shown + "</button></form></div></details>";
         }
 
         void send(HttpExchange exchange, int status, byte[] body, Map<String, String> extra, List<String> cookies, boolean[] started) throws IOException {
@@ -1135,6 +1551,7 @@ public final class Demo {
 
     static String move(String value, URI base) {
         URI parsed = URI.create(value);
+        if (parsed.getScheme() == null || parsed.getHost() == null) return value;
         String hostname = base.getHost() == null ? "" : base.getHost();
         if (hostname.contains(":")) hostname = "[" + hostname + "]";
         String netloc = hostname;
@@ -1258,6 +1675,29 @@ public final class Demo {
     static String messageOf(Throwable err) {
         String message = err.getMessage();
         return message == null || message.isBlank() ? err.toString() : message;
+    }
+
+    /** Who a page names: the username, else the email, else the NameID. */
+    static String displayName(SamlLogin login) {
+        if (login == null) return "";
+        String username = login.username();
+        if (username != null && !username.isEmpty()) return username;
+        for (String name : List.of(
+            "mail", "email",
+            "urn:oid:0.9.2342.19200300.100.1.3",
+            "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")) {
+            String value = firstAttribute(login, name);
+            if (value != null && !value.isEmpty()) return value;
+        }
+        return login.nameId == null ? "" : login.nameId;
+    }
+
+    static String firstAttribute(SamlLogin login, String name) {
+        if (login == null || login.attributes == null) return null;
+        List<String> values = login.attributes.get(name);
+        if (values == null) return null;
+        for (String value : values) if (value != null && !value.isEmpty()) return value;
+        return null;
     }
 
     static String esc(Object value) {

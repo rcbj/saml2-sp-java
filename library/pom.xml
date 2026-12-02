@@ -46,6 +46,15 @@
       <version>10.10</version>
     </dependency>
     <dependency>
+      <groupId>com.iyasec</groupId>
+      <artifactId>iya-pep</artifactId>
+      <version>0.1.0</version>
+      <!-- The embedded PEP is optional, as the Rust library's pep feature:
+           an application that configures a pep section adds it, and a
+           section without it is refused (PepSection). -->
+      <optional>true</optional>
+    </dependency>
+    <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
       <version>6.1.3</version>
@@ -70,7 +79,7 @@
              compiled into the test classpaths only, never into a published jar. -->
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>build-helper-maven-plugin</artifactId>
-        <version>3.6.2</version>
+        <version>3.8.0</version>
         <executions>
           <execution>
             <id>test-fixtures</id>
