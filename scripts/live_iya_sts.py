@@ -801,8 +801,46 @@ def flip_check(driver, client, sts_origin, token, application):
     return result
 
 
+def wait_until_readable(path, label, seconds=None):
+    """Poll until path is a non-empty file. SSF_CLIENT_WAIT_SECONDS overrides the bound; 0 checks once."""
+    if seconds is None:
+        seconds = float(os.environ.get("SSF_CLIENT_WAIT_SECONDS", "30"))
+    target = Path(path)
+    deadline = time.monotonic() + max(float(seconds), 0)
+    while True:
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{label} was not a readable file ({target})")
+        time.sleep(0.2)
+
+
+def wait_for_ssf_client_files(config):
+    """The realm writes the receiver's TLS client certificate after the application exists."""
+    raw = json.loads(Path(config).read_text(encoding="utf-8"))
+    if raw.get("signals") is False:
+        return
+    ssf = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
+    base = Path(config).parent
+    for member in ("clientKey", "clientCertificate"):
+        value = ssf.get(member)
+        if not isinstance(value, str) or not value:
+            continue
+        text = value[5:] if value.startswith("file:") else value
+        if "-----BEGIN" in text or text.startswith("env:"):
+            continue
+        path = Path(text) if Path(text).is_absolute() else (base / text)
+        wait_until_readable(path, f"ssf.{member}")
+
+
 def demo_mounts(demo_dir, pep_key=None):
     """The SP key pair, the IdP metadata, the receiver's client key when it exists, and the PEP key."""
+    config = demo_dir / "saml.json"
+    if config.is_file():
+        wait_for_ssf_client_files(config)
     mounts = []
     for name in ("sp.key", "sp.crt", "idp-metadata.xml", "ssf-client.key", "ssf-client.crt"):
         path = demo_dir / "generated" / name

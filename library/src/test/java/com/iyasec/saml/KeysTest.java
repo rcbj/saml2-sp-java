@@ -47,6 +47,22 @@ class KeysTest {
         assertEquals(List.of(List.of(6, "https://sp.example/saml/metadata")), sans(named));
     }
 
+    @Test
+    void metadataIgnoresAMissingSsfClientCertificate() throws Exception {
+        Path dir = Files.createTempDirectory("saml-meta-");
+        Keys.KeyPair pair = Keys.createSelfSigned(Keys.serviceProviderSubject("sp", "http://localhost:3000/saml/metadata"), 1, 2048);
+        Files.writeString(dir.resolve("sp.key"), pair.privateKeyPem());
+        Files.writeString(dir.resolve("sp.crt"), pair.certificatePem());
+        Path config = dir.resolve("saml.json");
+        Files.writeString(config, "{\"entityId\":\"http://localhost:3000/saml/metadata\",\"acsUrl\":\"http://localhost:3000/saml/acs\","
+            + "\"privateKey\":\"sp.key\",\"certificate\":\"sp.crt\",\"idpMetadata\":\"https://idp.example/metadata\","
+            + "\"ssf\":{\"clientKey\":\"generated/missing.key\",\"clientCertificate\":\"generated/missing.crt\",\"pollIntervalMs\":3000}}");
+        Path out = dir.resolve("sp-metadata.xml");
+        Cli.run(new String[] {"metadata", "--config", config.toString(), "--out", out.toString()});
+        assertTrue(Files.readString(out).contains("EntityDescriptor"));
+        assertTrue(Files.readString(config).contains("generated/missing.key"));
+    }
+
     /** The JDK writes RFC 1779 names most-significant last; the certificate has CN first. */
     private static String cnFirst(String rfc1779) {
         List<String> parts = new java.util.ArrayList<>(List.of(rfc1779.split(",\\s*")));

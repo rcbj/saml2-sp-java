@@ -25,6 +25,7 @@ Usage:
   saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]
       This service provider's SAML metadata, from the configuration and its certificate. Written to
       --out, or to standard output. --entity-id and --acs-url replace the file's values for this run.
+      The SSF client certificate is not part of the document and need not exist yet.
 
   saml2-sp summarize-idp
       Read identity-provider metadata on standard input. Write the entityID, one single sign-on URL,
@@ -117,6 +118,8 @@ Usage:
         Map<String, Object> raw = new LinkedHashMap<>();
         rawMap.forEach((key, value) -> raw.put(String.valueOf(key), value));
         raw.remove("idpCa");
+        // The metadata is the SP key pair only. The SSF client certificate may not exist yet.
+        raw.remove("ssf");
         if (options.get("entity-id") != null) raw.put("entityId", options.get("entity-id"));
         if (options.get("acs-url") != null) raw.put("acsUrl", options.get("acs-url"));
         String xml = new ServiceProvider(Config.resolveConfig(new LinkedHashMap<>(raw), Path.of(configPath).toAbsolutePath().getParent().toString()), null, null).metadata();
