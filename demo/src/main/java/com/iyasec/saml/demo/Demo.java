@@ -204,6 +204,7 @@ public final class Demo {
         // expired. Read and written only under state.
         final Map<String, Long> finishedAttempts = new LinkedHashMap<>();
         ServiceProvider provider;
+        volatile Long ssfWaitDeadline;
         final MemorySessionIndex tracked = new MemorySessionIndex();
         volatile SignalsReceiver receiver;
         volatile String receiverState;
@@ -778,7 +779,55 @@ public final class Demo {
             redirect(exchange, "/u/" + here.session.account + "/?tab=events&verify=" + outcome, 303, null, started);
         }
 
+        void waitForSsfClientFiles() {
+            if (Boolean.FALSE.equals(file.get("signals"))) return;
+            Map<String, Object> block = asMap(file.get("ssf"));
+            if (block == null) return;
+            List<Path> paths = new ArrayList<>();
+            for (String member : List.of("clientKey", "clientCertificate")) {
+                Object value = block.get(member);
+                if (!(value instanceof String text) || text.isBlank()) continue;
+                if (text.startsWith("file:")) text = text.substring(5);
+                if (text.isBlank() || text.contains("-----BEGIN") || text.startsWith("env:")) continue;
+                Path path = Path.of(text);
+                if (!path.isAbsolute() && options.config.getParent() != null) path = options.config.getParent().resolve(text);
+                paths.add(path);
+            }
+            if (paths.isEmpty()) return;
+            if (ssfWaitDeadline == null) {
+                double seconds = 30;
+                String env = System.getenv("SSF_CLIENT_WAIT_SECONDS");
+                if (env != null && !env.isBlank()) {
+                    try {
+                        seconds = Double.parseDouble(env.trim());
+                    } catch (NumberFormatException ignored) {
+                        seconds = 30;
+                    }
+                }
+                if (Double.isNaN(seconds) || Double.isInfinite(seconds)) seconds = 30;
+                ssfWaitDeadline = System.nanoTime() + (long) (Math.max(seconds, 0) * 1_000_000_000d);
+            }
+            long deadline = ssfWaitDeadline;
+            for (Path path : paths) {
+                while (true) {
+                    try {
+                        if (Files.isRegularFile(path) && Files.size(path) > 0) break;
+                    } catch (IOException ignored) {
+                        // The file is not there yet.
+                    }
+                    if (System.nanoTime() >= deadline) return;
+                    try {
+                        Thread.sleep(200);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }
+
         ServiceProvider serviceProvider() {
+            waitForSsfClientFiles();
             synchronized (state) {
                 if (provider == null) {
                     provider = ServiceProvider.fromFile(options.config.toString(), portOverrides(), null);
