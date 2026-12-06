@@ -6,7 +6,11 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPairGenerator;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPrivateKey;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.security.spec.ECGenParameterSpec;
 import java.util.Collection;
 import java.util.List;
 
@@ -61,6 +65,16 @@ class KeysTest {
         Cli.run(new String[] {"metadata", "--config", config.toString(), "--out", out.toString()});
         assertTrue(Files.readString(out).contains("EntityDescriptor"));
         assertTrue(Files.readString(config).contains("generated/missing.key"));
+    }
+
+    @Test
+    void aPkcs8EcKeyAndAnRsaKeyBothLoad() throws Exception {
+        Keys.KeyPair rsa = Keys.createSelfSigned("sp", 1, 2048);
+        assertTrue(Keys.loadPrivateKey(rsa.privateKeyPem()) instanceof RSAPrivateCrtKey);
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        String pem = Keys.privateKeyPem(generator.generateKeyPair().getPrivate());
+        assertTrue(Keys.loadPrivateKey(pem) instanceof ECPrivateKey);
     }
 
     /** The JDK writes RFC 1779 names most-significant last; the certificate has CN first. */
