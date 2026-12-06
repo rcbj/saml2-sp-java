@@ -110,7 +110,7 @@ Add a `pep` section to `saml.json`. The PEP is off unless it is present.
 
 An unknown member is refused. `ServiceProvider.create` and `fromFile` start the PEP after the identity provider's metadata is read (the `pdpUrl` default needs its entityID). `start` registers and, in `local` mode, pulls once. An unreachable service is retried on the PEP's own thread. Decisions are Unavailable until then.
 
-`ssf.clientCertificate` and `ssf.clientKey` are the receiver's own TLS client identity: both or neither (PEM, a path relative to the configuration, or a placeholder). They must parse as a certificate and a PKCS#8 key. The demo presents that pair, and falls back to the SP key pair.
+`ssf.clientCertificate` and `ssf.clientKey` are the receiver's own TLS client identity: both or neither (PEM, a path relative to the configuration, or a placeholder). They must parse as a certificate and a private key: PKCS#8 (RSA or EC; the realm issues a P-256 key), a traditional RSA PEM, or a SEC 1 P-256 PEM. The demo presents that pair, and falls back to the SP key pair.
 
 ## Decide
 

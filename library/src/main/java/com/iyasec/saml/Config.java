@@ -7,13 +7,10 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPrivateKey;
-import java.security.spec.PKCS8EncodedKeySpec;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -228,14 +225,7 @@ public final class Config {
         try {
             var certificates = CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(certPem.getBytes(StandardCharsets.UTF_8)));
             if (certificates.isEmpty()) throw new IllegalArgumentException("no certificate");
-            String body = keyPem.replaceAll("-----BEGIN [^-]+-----", "").replaceAll("-----END [^-]+-----", "").replaceAll("\\s", "");
-            byte[] der = Base64.getDecoder().decode(body);
-            PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
-            try {
-                KeyFactory.getInstance("EC").generatePrivate(spec);
-            } catch (Exception ignored) {
-                KeyFactory.getInstance("RSA").generatePrivate(spec);
-            }
+            Keys.loadPrivateKey(keyPem);
         } catch (SamlError err) {
             throw err;
         } catch (Exception err) {

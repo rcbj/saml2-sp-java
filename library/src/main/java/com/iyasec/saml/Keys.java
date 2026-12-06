@@ -110,12 +110,28 @@ public final class Keys {
         }
     }
 
+    /**
+     * A PEM private key: PKCS#8 ({@code BEGIN PRIVATE KEY}, RSA or EC), PKCS#1
+     * RSA, or SEC 1 EC P-256 ({@code BEGIN EC PRIVATE KEY}). The service
+     * provider's own key is RSA. The realm issues the receiver's TLS client
+     * key as P-256.
+     */
     public static PrivateKey loadPrivateKey(String pem) {
         try {
+            boolean pkcs1 = pem.contains("BEGIN RSA PRIVATE KEY");
+            boolean sec1 = pem.contains("BEGIN EC PRIVATE KEY");
             String body = pem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s+", "");
             byte[] der = Base64.getDecoder().decode(body);
-            if (pem.contains("BEGIN RSA PRIVATE KEY")) der = pkcs1ToPkcs8(der);
-            return KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
+            if (pkcs1) der = pkcs1ToPkcs8(der);
+            else if (sec1) der = sec1ToPkcs8(der);
+            PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
+            if (pkcs1) return KeyFactory.getInstance("RSA").generatePrivate(spec);
+            if (sec1) return KeyFactory.getInstance("EC").generatePrivate(spec);
+            try {
+                return KeyFactory.getInstance("RSA").generatePrivate(spec);
+            } catch (Exception rsa) {
+                return KeyFactory.getInstance("EC").generatePrivate(spec);
+            }
         } catch (Exception err) {
             Caught.error(err);
             throw new SamlError("config", "the private key or certificate cannot be read: " + err.getMessage(), err);
@@ -209,6 +225,12 @@ public final class Keys {
     private static byte[] pkcs1ToPkcs8(byte[] pkcs1) {
         byte[] alg = Der.seq(Der.oid("1.2.840.113549.1.1.1"), Der.nul());
         return Der.seq(Der.integer(BigInteger.ZERO), alg, Der.octet(pkcs1));
+    }
+
+    /** SEC 1 ECPrivateKey wrapped as PKCS#8 for the named curve prime256v1. */
+    private static byte[] sec1ToPkcs8(byte[] sec1) {
+        byte[] alg = Der.seq(Der.oid("1.2.840.10045.2.1"), Der.oid("1.2.840.10045.3.1.7"));
+        return Der.seq(Der.integer(BigInteger.ZERO), alg, Der.octet(sec1));
     }
 
     private static String pem(String kind, byte[] der) {
