@@ -74,7 +74,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 A `pep` section without the package on the classpath is refused when the configuration is read, with `SamlError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSection.available()` says whether it is there. `decide`, `decideSession` and `pep()` name the package's types, so call them only in an application that has it.
 
-Until that artifact is on Maven Central, the image fetches `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`f2f30bda59f2a9254cf286e096bf95d380b4587c`, in `Dockerfile`), never a branch, and installs it before `mvn test` or `mvn package`, so the PEP tests always run. A failed fetch is not retried. Do not run Maven on the host.
+The artifact is on Maven Central, and the image resolves it from there by version before `mvn test` or `mvn package`, so the PEP tests always run. Do not run Maven on the host.
 
 A `pep` section is ignored only when it is absent. A section that names no `mode` is `local`.
 
