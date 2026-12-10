@@ -4,11 +4,11 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.9-eclipse-temurin-26 AS test
+FROM maven:3.10.0-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code: python3, and the
-# openssl CLI it reads certificate names with. git fetches iya-pep at the
-# pinned commit, which is not on Maven Central yet; one attempt, not retried.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 openssl && rm -rf /var/lib/apt/lists/*
+# openssl CLI it reads certificate names with. com.iyasec:iya-pep 0.1.0 comes
+# from Maven Central, by version, like every other dependency.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Both modules: library/ (the published library) and demo/ (the demo, and
 # TrustChainTest, which runs scripts/ against demo/saml.json).
@@ -19,28 +19,16 @@ COPY demo/src demo/src
 COPY demo/public demo/public
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
-RUN git init /opt/iya-pep \
- && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin f2f30bda59f2a9254cf286e096bf95d380b4587c \
- && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
- && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install \
- && mvn -B test
+RUN mvn -B test
 
-FROM maven:3.9-eclipse-temurin-26 AS build
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM maven:3.10.0-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
 COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 # The demo module copies its runtime dependencies, the library among them, to demo/target/dependency.
-# iya-pep is installed from the same pinned commit as the test stage.
-RUN git init /opt/iya-pep \
- && git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /opt/iya-pep fetch --depth 1 origin f2f30bda59f2a9254cf286e096bf95d380b4587c \
- && git -C /opt/iya-pep checkout --detach FETCH_HEAD \
- && mvn -B -f /opt/iya-pep/pom.xml -DskipTests install \
- && mvn -B -DskipTests package
+RUN mvn -B -DskipTests package
 FROM eclipse-temurin:25-jre
 WORKDIR /app
 # The demo's jar under the name the image has always run, and beside it every
