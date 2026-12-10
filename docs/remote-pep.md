@@ -34,7 +34,7 @@ Register the service provider from its metadata (`/admin-api/applications/create
 
 ### 2. Create the PEP's service account
 
-A directory account with no password, owned by `admin-write`, in the group `remote-peps`. The demo's account is `pep-saml-demo` (`--pep-name`).
+A directory account with no password, owned by `admin-write`, in the group `remote-peps`. The demo's account is `pep-saml2-sp-java-demo` (`--pep-name`).
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
@@ -229,7 +229,7 @@ The PEP's credential is the same in both modes: a certified key and a DPoP-bound
 
 With a `pep` section, the demo protects `GET /attribute-protected` (`Access.of("read", "attribute-protected", "attr1")`) and `/orders/<id>` (`read` on GET, `write` on any other method, type `order`, id the path segment). No sign-in is 401. The status after that is `decision.httpStatus()`: 200 on a Permit, 403 on a Deny and on Unavailable. When the service provider will not load, the page is 403 as well. The first non-expired account in the `aset` cookie is the subject. `decideSession` uses the index the receiver shares, so a session that was signed out or ended by an event is a Deny even if a cookie still names it.
 
-One command sets the demo up: `python3 scripts/configure_iya_sts.py --pep local` (or a bare `--pep`) or `--pep central` (`--pep-name`, default `pep-saml-demo`). After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, and writes the `pep` section (`name`, `mode`, `assertionKey: generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
+One command sets the demo up: `python3 scripts/configure_iya_sts.py --pep local` (or a bare `--pep`) or `--pep central` (`--pep-name`, default `pep-saml2-sp-java-demo`). After registering the service provider it does steps 2 to 6, gives the test user `attr1=abc123`, and writes the `pep` section (`name`, `mode`, `assertionKey: generated/pep-key.pem`), keeping other members. The Shared Signals receiver's TLS client certificate is the one the realm issues (`generated/ssf-client.key` mode 0600 and `generated/ssf-client.crt`). The SP certificate is not added to the process-wide truststore. An anchor an earlier run added is removed. `--dry-run` lists every call and prints no secret.
 
 ```sh
 docker compose build
