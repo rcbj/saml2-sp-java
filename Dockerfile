@@ -4,7 +4,7 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.9-eclipse-temurin-26 AS test
+FROM maven:3.10.0-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code: python3, and the
 # openssl CLI it reads certificate names with. com.iyasec:iya-pep 0.1.0 comes
 # from Maven Central, by version, like every other dependency.
@@ -21,7 +21,7 @@ COPY scripts scripts
 COPY demo/saml.json demo/saml.json
 RUN mvn -B test
 
-FROM maven:3.9-eclipse-temurin-26 AS build
+FROM maven:3.10.0-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
