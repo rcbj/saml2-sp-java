@@ -20,8 +20,8 @@ The order:
      here (0600, never printed) and certified with issue-pep-credential bound
      to the SP's application; the table's catalogue rows; the root policy and
      the shared policy from their ALFA.
-  4. Phase root: the live test, in a Maven container (git added; iya-pep
-     installed into a Maven volume at the library's pin).
+  4. Phase root: the live test, in a Maven container (iya-pep 0.1.0
+     resolved from Maven Central into a Maven volume).
   5. Phase application: the application's own policy written from its ALFA,
      the reference to the shared policy added in the editor, fine-grained
      authorization enforced; the live test again.
@@ -51,47 +51,13 @@ import live_iya_sts as live  # noqa: E402  (this directory's own helpers)
 ROOT = live.ROOT
 TABLE_DIR = ROOT / "library" / "src" / "test" / "resources" / "authzen"
 MAVEN_BASE = os.environ.get("AUTHZEN_MAVEN_IMAGE") or "maven:3.9-eclipse-temurin-26"
-MAVEN_IMAGE = "saml2-sp-java-authzen:maven"
 MAVEN_VOLUME = os.environ.get("AUTHZEN_MAVEN_VOLUME") or "saml2-sp-java-authzen-m2"
 CLI_IMAGE = os.environ.get("SAML_CLI_IMAGE") or "saml2-sp-java-authzen:cli"
-IYA_PEP_COMMIT = "f2f30bda59f2a9254cf286e096bf95d380b4587c"
 PEPS = {"central": "pep-saml-azn-central", "local": "pep-saml-azn-local"}
 
 
 def table():
     return json.loads((TABLE_DIR / "cases.json").read_text(encoding="utf-8"))
-
-
-def maven_image():
-    """maven:3.9-eclipse-temurin-26 plus git, so the pin of iya-pep can be fetched."""
-    if subprocess.run(["docker", "image", "inspect", MAVEN_IMAGE], capture_output=True, check=False).returncode == 0:
-        return MAVEN_IMAGE
-    dockerfile = (f"FROM {MAVEN_BASE}\n"
-                  "RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates "
-                  "&& rm -rf /var/lib/apt/lists/*\n")
-    live.run(["docker", "build", "-t", MAVEN_IMAGE, "-"], input=dockerfile, capture_output=True)
-    return MAVEN_IMAGE
-
-
-def ensure_iya_pep(image):
-    """Install the pinned iya-pep into the Maven volume once. The test image does the same."""
-    probe = subprocess.run(
-        ["docker", "run", "--rm", "-v", f"{MAVEN_VOLUME}:/m2", image, "cat", "/m2/.iya-pep-pin"],
-        capture_output=True, text=True, check=False,
-    )
-    if probe.returncode == 0 and probe.stdout.strip() == IYA_PEP_COMMIT:
-        return
-    script = (
-        "set -euo pipefail\n"
-        "rm -rf /opt/iya-pep\n"
-        "git init /opt/iya-pep\n"
-        "git -C /opt/iya-pep remote add origin https://github.com/rcbj/iya-pep-java.git\n"
-        f"git -C /opt/iya-pep fetch --depth 1 origin {IYA_PEP_COMMIT}\n"
-        "git -C /opt/iya-pep checkout --detach FETCH_HEAD\n"
-        "mvn -B -f /opt/iya-pep/pom.xml -DskipTests -Dmaven.repo.local=/m2 install\n"
-        f"printf '%s\\n' {IYA_PEP_COMMIT} > /m2/.iya-pep-pin\n"
-    )
-    live.docker("run", "--rm", "-v", f"{MAVEN_VOLUME}:/m2", image, "bash", "-lc", script)
 
 
 def maven(work, env_names, *command, env=None):
@@ -108,7 +74,7 @@ def maven(work, env_names, *command, env=None):
         "-v", f"{ROOT}:/src:ro",
         "-v", f"{work}:/work",
         "-w", "/src",
-        MAVEN_IMAGE, *command,
+        MAVEN_BASE, *command,
         env=env,
     )
 
@@ -296,8 +262,6 @@ def main():
     os.environ["ADMIN_API_CLIENT_SECRET"] = secret
     os.environ["STS_ADMIN_API_CLIENT_SECRET"] = secret
     cases = table()
-    image = maven_image()
-    ensure_iya_pep(image)
     if not os.environ.get("SAML_CLI_IMAGE"):
         live.docker("build", "-t", CLI_IMAGE, str(ROOT))
     sts_origin, sts_name = live.prepare_sts(sts_port, secret)
