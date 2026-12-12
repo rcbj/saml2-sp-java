@@ -148,9 +148,11 @@ public final class Bindings {
             return out;
         }
         String sigAlg = uriUnescape(raw.getOrDefault("SigAlg", ""));
-        String javaAlg = XmlSignature.QUERY_ALGORITHMS.get(sigAlg);
+        // The XML path's methods and its verifier: the key type is bound to the method and
+        // RSA keys under JwsAlgorithms.MIN_RSA_BITS are refused.
+        String javaAlg = XmlSignature.SIGNATURE_ALGORITHMS.get(sigAlg);
         if (javaAlg == null) {
-            throw new SamlError("signature", "the query is signed with " + (sigAlg.isEmpty() ? "(no SigAlg)" : sigAlg) + ", which is refused");
+            throw new SamlError("signature", "the query is signed with " + (sigAlg.isEmpty() ? "(no SigAlg)" : sigAlg) + ", which is refused (" + XmlSignature.ACCEPTED + ")");
         }
         StringBuilder signed = new StringBuilder();
         signed.append(param).append('=').append(message);
@@ -165,7 +167,7 @@ public final class Bindings {
             throw new SamlError("signature", "the query string signature does not verify against the identity provider's certificate", err);
         }
         for (X509Certificate cert : certs) {
-            if (verify(cert, javaAlg, data, sigBytes)) {
+            if (XmlSignature.verifyValue(cert, javaAlg, data, sigBytes)) {
                 out.put("signed", true);
                 return out;
             }
@@ -210,18 +212,6 @@ public final class Bindings {
         } catch (Exception err) {
             Caught.error(err);
             throw new SamlError("signature", "the signature could not be produced: " + err.getMessage(), err);
-        }
-    }
-
-    static boolean verify(X509Certificate cert, String algorithm, byte[] data, byte[] sig) {
-        try {
-            Signature signature = Signature.getInstance(algorithm);
-            signature.initVerify(cert.getPublicKey());
-            signature.update(data);
-            return signature.verify(sig);
-        } catch (Exception err) {
-            Caught.warn(err);
-            return false;
         }
     }
 }
