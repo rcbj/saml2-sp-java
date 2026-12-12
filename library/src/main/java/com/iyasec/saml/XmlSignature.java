@@ -6,6 +6,8 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.interfaces.ECPublicKey;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -14,11 +16,15 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.xml.security.Init;
 import org.apache.xml.security.c14n.Canonicalizer;
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
-/** XML signatures. Exclusive canonicalization is Santuario's; RSA is the JDK's. */
+/**
+ * XML signatures. Canonicalization is Santuario's; RSA and ECDSA are the JDK's; ML-DSA and
+ * SLH-DSA are Bouncy Castle's lightweight API (JwsAlgorithms).
+ */
 public final class XmlSignature {
     public static final String EXC_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#";
     public static final String EXC_C14N_COMMENTS = "http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
@@ -28,12 +34,41 @@ public final class XmlSignature {
     public static final String RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
     public static final String SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256";
 
+    public static final String ECDSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
+    public static final String ECDSA_SHA384 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
+    // draft-eastlake-rfc9231bis-xmlsec-uris-11 (an individual draft; iya-sts emits these).
+    public static final String ML_DSA_44 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44";
+    public static final String ML_DSA_65 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65";
+    public static final String ML_DSA_87 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87";
+    public static final String SLH_DSA_SHA2_128S = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s";
+
+    /**
+     * The SignatureMethod URIs accepted on an XML signature, and what verifies each:
+     * a JDK RSA or ECDSA name, or the ML-DSA / SLH-DSA parameter set (pure, empty context).
+     */
     public static final Map<String, String> SIGNATURE_ALGORITHMS = Map.of(
+        RSA_SHA256, "SHA256withRSA",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "SHA384withRSA",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "SHA512withRSA",
+        ECDSA_SHA256, "SHA256withECDSA",
+        ECDSA_SHA384, "SHA384withECDSA",
+        ML_DSA_44, "ML-DSA-44",
+        ML_DSA_65, "ML-DSA-65",
+        ML_DSA_87, "ML-DSA-87",
+        SLH_DSA_SHA2_128S, "SLH-DSA-SHA2-128s"
+    );
+    /** The SigAlg values accepted on a redirect-binding query signature (RSA only). */
+    public static final Map<String, String> QUERY_ALGORITHMS = Map.of(
         RSA_SHA256, "SHA256withRSA",
         "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "SHA384withRSA",
         "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "SHA512withRSA"
     );
-    public static final Map<String, String> QUERY_ALGORITHMS = SIGNATURE_ALGORITHMS;
+    private static final Map<String, String> PUBLIC_KEY_OIDS = Map.of(
+        "ML-DSA-44", "2.16.840.1.101.3.4.3.17",
+        "ML-DSA-65", "2.16.840.1.101.3.4.3.18",
+        "ML-DSA-87", "2.16.840.1.101.3.4.3.19",
+        "SLH-DSA-SHA2-128s", "2.16.840.1.101.3.4.3.20"
+    );
     public static final Map<String, String> DIGEST_ALGORITHMS = Map.of(
         SHA256, "SHA-256",
         "http://www.w3.org/2001/04/xmldsig-more#sha384", "SHA-384",
@@ -68,7 +103,7 @@ public final class XmlSignature {
         String sigAlg = algorithm(signedInfo, "SignatureMethod");
         String javaAlg = SIGNATURE_ALGORITHMS.get(sigAlg);
         if (javaAlg == null) {
-            throw new SamlError("signature", what + "'s signature uses " + (sigAlg.isEmpty() ? "(none)" : sigAlg) + ", which is refused (SHA-1 and non-RSA algorithms are not accepted)");
+            throw new SamlError("signature", what + "'s signature uses " + (sigAlg.isEmpty() ? "(none)" : sigAlg) + ", which is refused (accepted: rsa-sha256/384/512, ecdsa-sha256/384, ml-dsa-44/65/87, slh-dsa-sha2-128s; SHA-1 is not)");
         }
         List<Element> refs = Xml.children(signedInfo, Xml.DS, "Reference");
         if (refs.size() != 1) {
@@ -119,7 +154,7 @@ public final class XmlSignature {
         }
         boolean verified = false;
         for (X509Certificate cert : certs) {
-            if (Bindings.verify(cert, javaAlg, signedBytes, sigBytes)) {
+            if (verifyValue(cert, javaAlg, signedBytes, sigBytes)) {
                 verified = true;
                 break;
             }
@@ -128,6 +163,40 @@ public final class XmlSignature {
             throw new SamlError("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
         }
         return signedContent(element);
+    }
+
+    /**
+     * Verifies a SignatureValue over the canonical SignedInfo with the configured
+     * certificate's key. RSA needs at least 2048 bits. ECDSA is raw r||s (XML Signature
+     * 1.1), and DER is also read, on P-256 or stronger. ML-DSA and SLH-DSA are pure with
+     * an empty context, and the certificate's key must carry the method's OID.
+     */
+    static boolean verifyValue(X509Certificate cert, String method, byte[] data, byte[] sig) {
+        try {
+            if (method.endsWith("withRSA")) {
+                return JwsAlgorithms.rsa(cert.getPublicKey(), "RS" + method.substring(3, 6), data, sig);
+            }
+            if (method.endsWith("withECDSA")) {
+                if (!(cert.getPublicKey() instanceof ECPublicKey ec)) return false;
+                int bits = ec.getParams().getCurve().getField().getFieldSize();
+                if (bits < 256) return false;
+                int size = (bits + 7) / 8;
+                Signature verifier = Signature.getInstance(sig.length == 2 * size ? method + "inP1363Format" : method);
+                verifier.initVerify(ec);
+                verifier.update(data);
+                return verifier.verify(sig);
+            }
+            String oid = PUBLIC_KEY_OIDS.get(method);
+            if (oid == null) return false;
+            SubjectPublicKeyInfo spki = org.bouncycastle.asn1.x509.Certificate.getInstance(cert.getEncoded()).getSubjectPublicKeyInfo();
+            if (!oid.equals(spki.getAlgorithm().getAlgorithm().getId()) || spki.getAlgorithm().getParameters() != null) return false;
+            byte[] key = spki.getPublicKeyData().getOctets();
+            if (method.startsWith("ML-DSA")) return JwsAlgorithms.verifyMlDsa(method, key, new byte[0], data, sig);
+            return JwsAlgorithms.verifySlhDsa(method, key, data, sig);
+        } catch (Exception err) {
+            Caught.warn(err);
+            return false;
+        }
     }
 
     public static String signEnveloped(String xml, String elementId, PrivateKey key, X509Certificate certificate) {

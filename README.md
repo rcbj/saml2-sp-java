@@ -110,6 +110,32 @@ Every key, certificate and secret the demo and its install script use, with who 
 
 The PEP's credential is the same in both: a certified key and a DPoP-bound token. The receiver's realm-issued TLS client certificate is checked the same way. The install script's `--idp` is the realm URL (`https://host/realm/<id>` or the default realm).
 
+## Signature algorithms
+
+Every Security Event Token is verified with a key from the published JWKS, chosen by `kid`, and the key must fit the algorithm: an `EC` key on the algorithm's curve, an `OKP` key on Ed25519 or Ed448, an `AKP` key (RFC 9964) whose `alg` is the algorithm. `none` is refused and so is HMAC.
+
+| Family | `alg` |
+|---|---|
+| RSA (2048 bits or more) | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` |
+| ECDSA (raw `r\|\|s`) | `ES256` `ES384` `ES512`, and `ES256K` (secp256k1, RFC 8812) |
+| EdDSA | `EdDSA` on Ed25519 or Ed448 (the key's `crv` decides, RFC 8037), and `Ed25519` |
+| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` |
+| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` |
+| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07; both halves must verify) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519`, and from -03 `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`. The ECDSA composites read the -07 form (`0x04\|\|x\|\|y`, DER signature) and the -03 form (`x\|\|y`, `r\|\|s`) |
+
+XML signatures on assertions and responses accept these SignatureMethods. ML-DSA and SLH-DSA are pure, with an empty context, over the canonical SignedInfo; their URIs come from draft-eastlake-rfc9231bis-xmlsec-uris-11, an individual draft, and are the ones iya-sts emits.
+
+| Method | URI |
+|---|---|
+| rsa-sha256, rsa-sha384, rsa-sha512 (2048 bits or more) | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (`-sha384`, `-sha512`) |
+| ecdsa-sha256, ecdsa-sha384 (P-256 or stronger; raw `r\|\|s`, DER also read) | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256` (`#ecdsa-sha384`) |
+| ml-dsa-44, ml-dsa-65, ml-dsa-87 | `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44` (`#ml-dsa-65`, `#ml-dsa-87`) |
+| slh-dsa-sha2-128s | `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s` |
+
+The identity provider's certificate (configured, or read from its metadata) may carry an RSA, EC, ML-DSA (`2.16.840.1.101.3.4.3.17`-`.19`) or SLH-DSA (`2.16.840.1.101.3.4.3.20`) key, and the key must be the one the method names. The certificate in KeyInfo is never trusted on its own. SHA-1 is refused. A Reference with no canonicalization Transform (iya-sts's ECDSA signatures list only `enveloped-signature`) is canonicalized with inclusive Canonical XML 1.0, as XML Signature requires; so an ECDSA-signed assertion that iya-sts embeds in a Response declaring other namespaces does not verify (a known iya-sts finding: its ECDSA signer omits the exclusive-c14n Transform).
+
+RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA, and this library's bytecode is 17. `JwsAlgorithms.ASYMMETRIC` is the list. The suite runs the interop vectors iya-sts signed (`library/src/test/resources/sig-interop-vectors`) and fails when a listed algorithm has no vector that verifies.
+
 ## Errors
 
 A caught exception is written to `java.lang.System.Logger` with its stack. The JDK sends that logger to `java.util.logging` unless the application installs a `System.LoggerFinder`. Where this library already threw `SamlError`, it still throws `SamlError`, and the caught exception is the cause.
