@@ -57,12 +57,13 @@ public final class XmlSignature {
         ML_DSA_87, "ML-DSA-87",
         SLH_DSA_SHA2_128S, "SLH-DSA-SHA2-128s"
     );
-    /** The SigAlg values accepted on a redirect-binding query signature (RSA only). */
-    public static final Map<String, String> QUERY_ALGORITHMS = Map.of(
-        RSA_SHA256, "SHA256withRSA",
-        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "SHA384withRSA",
-        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "SHA512withRSA"
-    );
+    /**
+     * The SigAlg values accepted on an HTTP-Redirect query signature: the same map as
+     * {@link #SIGNATURE_ALGORITHMS}, verified by the same {@code verifyValue}, so the two
+     * bindings cannot drift.
+     */
+    public static final Map<String, String> QUERY_ALGORITHMS = SIGNATURE_ALGORITHMS;
+    static final String ACCEPTED = "accepted: rsa-sha256/384/512, ecdsa-sha256/384, ml-dsa-44/65/87, slh-dsa-sha2-128s; SHA-1 is not";
     private static final Map<String, String> PUBLIC_KEY_OIDS = Map.of(
         "ML-DSA-44", "2.16.840.1.101.3.4.3.17",
         "ML-DSA-65", "2.16.840.1.101.3.4.3.18",
@@ -103,7 +104,7 @@ public final class XmlSignature {
         String sigAlg = algorithm(signedInfo, "SignatureMethod");
         String javaAlg = SIGNATURE_ALGORITHMS.get(sigAlg);
         if (javaAlg == null) {
-            throw new SamlError("signature", what + "'s signature uses " + (sigAlg.isEmpty() ? "(none)" : sigAlg) + ", which is refused (accepted: rsa-sha256/384/512, ecdsa-sha256/384, ml-dsa-44/65/87, slh-dsa-sha2-128s; SHA-1 is not)");
+            throw new SamlError("signature", what + "'s signature uses " + (sigAlg.isEmpty() ? "(none)" : sigAlg) + ", which is refused (" + ACCEPTED + ")");
         }
         List<Element> refs = Xml.children(signedInfo, Xml.DS, "Reference");
         if (refs.size() != 1) {
@@ -167,7 +168,8 @@ public final class XmlSignature {
 
     /**
      * Verifies a SignatureValue over the canonical SignedInfo with the configured
-     * certificate's key. RSA needs at least 2048 bits. ECDSA is raw r||s (XML Signature
+     * certificate's key (also the HTTP-Redirect query signature, Bindings.readRedirect).
+     * Each method runs only with a key of its own kind. RSA needs at least 2048 bits. ECDSA is raw r||s (XML Signature
      * 1.1), and DER is also read, on P-256 or stronger. ML-DSA and SLH-DSA are pure with
      * an empty context, and the certificate's key must carry the method's OID.
      */
