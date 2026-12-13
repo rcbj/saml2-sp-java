@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.cert.X509Certificate;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -15,12 +16,18 @@ import java.util.Map;
 public final class Cli {
     static final String USAGE = """
 Usage:
-  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
+  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>]
+                         [--key-type <type>] [--encryption <ml-kem-512|ml-kem-768|ml-kem-1024>] [--force]
+  saml2-sp generate-keys --key <file> --cert <file> [--enc-key <file> --enc-cert <file>] [same options]
+      A new signing key and a self-signed certificate, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
       The certificate is CN=<--cn, default "saml2-sp service provider">, O=saml2-sp, with the entityID
       (--entity-id, else the configuration's entityId) as a subjectAltName URI: never a bare host.
+      --key-type: rsa (default, --bits 2048/3072/4096), ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65,
+      ml-dsa-87, slh-dsa-sha2-128s or slh-dsa-shake-128s.
+      --encryption also makes an ML-KEM decryption key and its certificate (keyEncipherment), issued by
+      the new signing key, at --enc-key and --enc-cert (else the configuration's encryptionKey and
+      encryptionCertificate, else sp-enc.key and sp-enc.crt beside the key).
 
   saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]
       This service provider's SAML metadata, from the configuration and its certificate. Written to
@@ -90,24 +97,69 @@ Usage:
             throw new Exit("--bits must be 2048, 3072 or 4096");
         }
         Keys.CertificateSubject subject = Keys.serviceProviderSubject(paths.commonName, paths.entityId);
-        Keys.KeyPair pair = Keys.createSelfSigned(subject, days, bits);
-        if (paths.key.getParent() != null) Files.createDirectories(paths.key.getParent());
-        Files.writeString(paths.key, pair.privateKeyPem());
-        Files.writeString(paths.cert, pair.certificatePem());
+        String keyType = options.getOrDefault("key-type", "rsa");
+        if (!Keys.KEY_TYPES.contains(keyType) || keyType.startsWith("ml-kem")) {
+            throw new Exit("--key-type must be rsa, ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s or slh-dsa-shake-128s");
+        }
+        String encryption = options.get("encryption");
+        if (encryption != null && !encryption.startsWith("ml-kem-") || encryption != null && !Keys.KEY_TYPES.contains(encryption)) {
+            throw new Exit("--encryption must be ml-kem-512, ml-kem-768 or ml-kem-1024");
+        }
+        Path encKey = null;
+        Path encCert = null;
+        if (encryption != null) {
+            encKey = options.get("enc-key") != null ? Path.of(options.get("enc-key")).toAbsolutePath()
+                : paths.encKey != null ? paths.encKey : paths.key.resolveSibling("sp-enc.key");
+            encCert = options.get("enc-cert") != null ? Path.of(options.get("enc-cert")).toAbsolutePath()
+                : paths.encCert != null ? paths.encCert : paths.key.resolveSibling("sp-enc.crt");
+            if (!force && (Files.exists(encKey) || Files.exists(encCert))) {
+                throw new Exit((Files.exists(encKey) ? encKey : encCert) + " already exists; pass --force to replace the key pair.");
+            }
+        }
+        String keyPem;
+        X509Certificate certificate;
+        if ("rsa".equals(keyType)) {
+            Keys.KeyPair pair = Keys.createSelfSigned(subject, days, bits);
+            keyPem = pair.privateKeyPem();
+            certificate = pair.certificate();
+        } else {
+            Keys.Generated generated = Keys.generate(keyType, bits);
+            keyPem = generated.privateKeyPem();
+            certificate = Keys.certificate(generated.subjectPublicKeyInfo(), subject, SpKey.fromPem(keyPem), subject, days, false);
+        }
+        write(paths.key, keyPem, paths.cert, Keys.certificatePem(certificate));
+        Keys.KeyPair described = new Keys.KeyPair(keyPem, Keys.certificatePem(certificate), null, certificate);
+        System.out.println("Wrote the private key  " + paths.key + " (mode 600)");
+        System.out.println("Wrote the certificate  " + paths.cert);
+        System.out.println("  key       " + SpKey.fromPem(keyPem).describe());
+        System.out.println("  subject   " + subject.describe());
+        if (!subject.uris().isEmpty()) System.out.println("  altname   URI:" + String.join(", URI:", subject.uris()));
+        System.out.println("  valid to  " + described.validTo());
+        System.out.println("  sha256    " + described.fingerprint256());
+        if (encryption != null) {
+            Keys.Generated kem = Keys.generate(encryption, bits);
+            Keys.CertificateSubject encSubject = new Keys.CertificateSubject(subject.commonName() + " (encryption)", subject.organization(), subject.uris());
+            X509Certificate encCertificate = Keys.certificate(kem.subjectPublicKeyInfo(), encSubject, SpKey.fromPem(keyPem), subject, days, true);
+            write(encKey, kem.privateKeyPem(), encCert, Keys.certificatePem(encCertificate));
+            System.out.println("Wrote the decryption key  " + encKey + " (mode 600, " + encryption + ")");
+            System.out.println("Wrote its certificate     " + encCert + " (issued by the signing key)");
+            System.out.println("  set encryptionKey and encryptionCertificate in the configuration to these files");
+        }
+    }
+
+    private static void write(Path key, String keyPem, Path cert, String certPem) throws Exception {
+        if (key.getParent() != null) Files.createDirectories(key.getParent());
+        if (cert.getParent() != null) Files.createDirectories(cert.getParent());
+        Files.writeString(key, keyPem);
+        Files.writeString(cert, certPem);
         try {
-            Files.setPosixFilePermissions(paths.key, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-            Files.setPosixFilePermissions(paths.cert, EnumSet.of(
+            Files.setPosixFilePermissions(key, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+            Files.setPosixFilePermissions(cert, EnumSet.of(
                 PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
                 PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ));
         } catch (UnsupportedOperationException ignored) {
             // Windows has no POSIX modes. The files are still the key pair.
         }
-        System.out.println("Wrote the private key  " + paths.key + " (mode 600)");
-        System.out.println("Wrote the certificate  " + paths.cert);
-        System.out.println("  subject   " + subject.describe());
-        if (!subject.uris().isEmpty()) System.out.println("  altname   URI:" + String.join(", URI:", subject.uris()));
-        System.out.println("  valid to  " + pair.validTo());
-        System.out.println("  sha256    " + pair.fingerprint256());
     }
 
     private static void metadata(Map<String, String> options) throws Exception {
@@ -148,6 +200,8 @@ Usage:
         String cert = options.get("cert");
         String commonName = options.get("cn");
         String entityId = options.get("entity-id");
+        String encKey = null;
+        String encCert = null;
         if (configPath != null) {
             Object parsed = Json.parse(Files.readString(Path.of(configPath)));
             if (!(parsed instanceof Map<?, ?> rawMap)) throw new Exit(configPath + " cannot be read as JSON");
@@ -157,10 +211,13 @@ Usage:
             key = key == null ? at(raw.get("privateKey"), "privateKey", configPath, base) : key;
             cert = cert == null ? at(raw.get("certificate"), "certificate", configPath, base) : cert;
             if ((entityId == null || entityId.isEmpty()) && raw.get("entityId") instanceof String entity) entityId = entity;
+            if (raw.get("encryptionKey") != null) encKey = at(raw.get("encryptionKey"), "encryptionKey", configPath, base);
+            if (raw.get("encryptionCertificate") != null) encCert = at(raw.get("encryptionCertificate"), "encryptionCertificate", configPath, base);
         }
         if (key == null || cert == null) throw new Exit("generate-keys needs --config, or --key and --cert\n\n" + USAGE);
         return new Paths(Path.of(key).toAbsolutePath(), Path.of(cert).toAbsolutePath(),
-            commonName == null ? "" : commonName, entityId == null ? "" : entityId);
+            commonName == null ? "" : commonName, entityId == null ? "" : entityId,
+            encKey == null ? null : Path.of(encKey), encCert == null ? null : Path.of(encCert));
     }
 
     private static String at(Object path, String what, String configPath, Path base) {
@@ -194,7 +251,7 @@ Usage:
         return false;
     }
 
-    private record Paths(Path key, Path cert, String commonName, String entityId) {}
+    private record Paths(Path key, Path cert, String commonName, String entityId, Path encKey, Path encCert) {}
 
     static final class Exit extends RuntimeException {
         final int status;

@@ -39,6 +39,18 @@ public final class Artifact {
     public static Resolved resolveArtifact(String artifact, String entityId, String idpEntityId,
                                            Map<Integer, String> services, List<X509Certificate> idpCertificates,
                                            PrivateKey key, X509Certificate certificate, Map<String, String> tls) {
+        SpKey signer = SpKey.of(key);
+        return resolveArtifact(artifact, entityId, idpEntityId, services, idpCertificates, signer, signer.choose(null), certificate, tls);
+    }
+
+    /**
+     * Resolves an artifact with an ArtifactResolve signed by the service provider's key.
+     *
+     * @param signatureAlgorithm the SignatureMethod URI ({@link SpKey#choose})
+     */
+    public static Resolved resolveArtifact(String artifact, String entityId, String idpEntityId,
+                                           Map<Integer, String> services, List<X509Certificate> idpCertificates,
+                                           SpKey key, String signatureAlgorithm, X509Certificate certificate, Map<String, String> tls) {
         Parsed parsed = parseArtifact(artifact);
         byte[] expected;
         try {
@@ -61,7 +73,7 @@ public final class Artifact {
         String unsigned = "<samlp:ArtifactResolve xmlns:samlp=\"" + Xml.SAMLP + "\" xmlns:saml=\"" + Xml.SAML + "\" ID=\"" + elementId
             + "\" Version=\"2.0\" IssueInstant=\"" + ISO.format(Instant.now()) + "\" Destination=\"" + Xml.escape(location) + "\">"
             + "<saml:Issuer>" + Xml.escape(entityId) + "</saml:Issuer><samlp:Artifact>" + Xml.escape(artifact) + "</samlp:Artifact></samlp:ArtifactResolve>";
-        String signed = XmlSignature.signEnveloped(unsigned, elementId, key, certificate);
+        String signed = XmlSignature.signEnveloped(unsigned, elementId, key, signatureAlgorithm, certificate);
         String envelope = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\"" + Xml.SOAP + "\"><soap:Body>"
             + signed + "</soap:Body></soap:Envelope>";
         Backchannel.Answer answer = Backchannel.send(location, "POST", Map.of(

@@ -148,6 +148,138 @@ public final class Keys {
         }
     }
 
+    /** The key types {@link #generate} makes, for {@code generate-keys --key-type} and {@code --encryption}. */
+    public static final java.util.List<String> KEY_TYPES = java.util.List.of("rsa", "ec-p256", "ec-p384", "ec-p521", "ml-dsa-44", "ml-dsa-65",
+        "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "ml-kem-512", "ml-kem-768", "ml-kem-1024");
+
+    /** A generated private key (PKCS#8 PEM) and its SubjectPublicKeyInfo (DER). */
+    public record Generated(String privateKeyPem, byte[] subjectPublicKeyInfo) {}
+
+    /**
+     * A new key of one of {@link #KEY_TYPES} (RSA is {@code bits} long), made with Bouncy Castle's
+     * lightweight API. ML-KEM keys decrypt; the others sign.
+     */
+    public static Generated generate(String type, int bits) {
+        SecureRandom random = new SecureRandom();
+        org.bouncycastle.crypto.AsymmetricCipherKeyPair pair;
+        switch (type) {
+            case "rsa" -> {
+                var generator = new org.bouncycastle.crypto.generators.RSAKeyPairGenerator();
+                generator.init(new org.bouncycastle.crypto.params.RSAKeyGenerationParameters(BigInteger.valueOf(65537), random, bits, 100));
+                pair = generator.generateKeyPair();
+            }
+            case "ec-p256", "ec-p384", "ec-p521" -> {
+                var oid = switch (type) {
+                    case "ec-p256" -> org.bouncycastle.asn1.x9.X9ObjectIdentifiers.prime256v1;
+                    case "ec-p384" -> org.bouncycastle.asn1.sec.SECObjectIdentifiers.secp384r1;
+                    default -> org.bouncycastle.asn1.sec.SECObjectIdentifiers.secp521r1;
+                };
+                var generator = new org.bouncycastle.crypto.generators.ECKeyPairGenerator();
+                generator.init(new org.bouncycastle.crypto.params.ECKeyGenerationParameters(
+                    new org.bouncycastle.crypto.params.ECNamedDomainParameters(oid, org.bouncycastle.asn1.x9.ECNamedCurveTable.getByOID(oid)), random));
+                pair = generator.generateKeyPair();
+            }
+            case "ml-dsa-44", "ml-dsa-65", "ml-dsa-87" -> {
+                var generator = new org.bouncycastle.crypto.generators.MLDSAKeyPairGenerator();
+                generator.init(new org.bouncycastle.crypto.params.MLDSAKeyGenerationParameters(random, switch (type) {
+                    case "ml-dsa-44" -> org.bouncycastle.crypto.params.MLDSAParameters.ml_dsa_44;
+                    case "ml-dsa-65" -> org.bouncycastle.crypto.params.MLDSAParameters.ml_dsa_65;
+                    default -> org.bouncycastle.crypto.params.MLDSAParameters.ml_dsa_87;
+                }));
+                pair = generator.generateKeyPair();
+            }
+            case "slh-dsa-sha2-128s", "slh-dsa-shake-128s" -> {
+                var generator = new org.bouncycastle.crypto.generators.SLHDSAKeyPairGenerator();
+                generator.init(new org.bouncycastle.crypto.params.SLHDSAKeyGenerationParameters(random,
+                    type.contains("sha2") ? org.bouncycastle.crypto.params.SLHDSAParameters.sha2_128s : org.bouncycastle.crypto.params.SLHDSAParameters.shake_128s));
+                pair = generator.generateKeyPair();
+            }
+            case "ml-kem-512", "ml-kem-768", "ml-kem-1024" -> {
+                var generator = new org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator();
+                generator.init(new org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters(random, switch (type) {
+                    case "ml-kem-512" -> org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_512;
+                    case "ml-kem-768" -> org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_768;
+                    default -> org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_1024;
+                }));
+                pair = generator.generateKeyPair();
+            }
+            default -> throw new SamlError("config", "the key type " + type + " is not one of " + String.join(", ", KEY_TYPES));
+        }
+        try {
+            return new Generated(pem("PRIVATE KEY", SpKey.pkcs8(pair.getPrivate())), SpKey.publicInfo(pair.getPrivate()).getEncoded());
+        } catch (java.io.IOException err) {
+            Caught.error(err);
+            throw new SamlError("config", "the key could not be encoded: " + err.getMessage(), err);
+        }
+    }
+
+    /**
+     * A certificate for a public key, signed by the issuer's key: self-signed when the subject is
+     * the issuer, or an ML-KEM encryption certificate issued by the service provider's signing key
+     * (ML-KEM cannot sign). Key usage is digitalSignature for a signing key, keyEncipherment for an
+     * encryption key (RFC 9935 for ML-KEM).
+     *
+     * @param subjectPublicKeyInfo the DER SubjectPublicKeyInfo of the certified key
+     * @param issuerKey the key that signs the certificate, with its default SignatureMethod
+     * @param issuer the issuer's name (equal to {@code subject} for a self-signed certificate)
+     * @param encryption whether the certified key encrypts (keyEncipherment) rather than signs
+     * @return the certificate
+     */
+    public static X509Certificate certificate(byte[] subjectPublicKeyInfo, CertificateSubject subject, SpKey issuerKey,
+                                              CertificateSubject issuer, int days, boolean encryption) {
+        try {
+            Instant notBefore = Instant.now().minusSeconds(60).truncatedTo(ChronoUnit.SECONDS);
+            Instant notAfter = notBefore.plus(days, ChronoUnit.DAYS);
+            byte[] serial = new byte[8];
+            new SecureRandom().nextBytes(serial);
+            serial[0] = (byte) (serial[0] & 0x7f);
+            String method = issuerKey.choose(null);
+            byte[] algorithm = signatureAlgorithm(method);
+            byte[] usage = encryption ? Der.bitString(new byte[] {(byte) 0x20}, 5) : Der.bitString(new byte[] {(byte) 0x80}, 7);
+            byte[] tbs = Der.seq(
+                Der.explicit(0, Der.integer(BigInteger.valueOf(2))),
+                Der.integer(new BigInteger(serial)),
+                algorithm,
+                name(issuer),
+                Der.seq(Der.utc(notBefore), Der.utc(notAfter)),
+                name(subject),
+                subjectPublicKeyInfo,
+                Der.explicit(3, extensions(subject.uris(), usage))
+            );
+            byte[] signature = issuerKey.sign(method, tbs);
+            if (method.contains("ecdsa")) signature = derEcdsa(signature);
+            byte[] certificate = Der.seq(tbs, algorithm, Der.bitString(signature));
+            return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(certificate));
+        } catch (SamlError err) {
+            throw err;
+        } catch (Exception err) {
+            Caught.error(err);
+            throw new SamlError("config", "the certificate could not be created: " + err.getMessage(), err);
+        }
+    }
+
+    private static byte[] signatureAlgorithm(String method) {
+        return switch (method) {
+            case SpKey.RSA_SHA256 -> Der.seq(Der.oid("1.2.840.113549.1.1.11"), Der.nul());
+            case SpKey.RSA_SHA384 -> Der.seq(Der.oid("1.2.840.113549.1.1.12"), Der.nul());
+            case SpKey.RSA_SHA512 -> Der.seq(Der.oid("1.2.840.113549.1.1.13"), Der.nul());
+            case SpKey.ECDSA_SHA256 -> Der.seq(Der.oid("1.2.840.10045.4.3.2"));
+            case SpKey.ECDSA_SHA384 -> Der.seq(Der.oid("1.2.840.10045.4.3.3"));
+            case SpKey.ECDSA_SHA512 -> Der.seq(Der.oid("1.2.840.10045.4.3.4"));
+            case SpKey.ML_DSA_44 -> Der.seq(Der.oid("2.16.840.1.101.3.4.3.17"));
+            case SpKey.ML_DSA_65 -> Der.seq(Der.oid("2.16.840.1.101.3.4.3.18"));
+            case SpKey.ML_DSA_87 -> Der.seq(Der.oid("2.16.840.1.101.3.4.3.19"));
+            case SpKey.SLH_DSA_SHA2_128S -> Der.seq(Der.oid("2.16.840.1.101.3.4.3.20"));
+            default -> Der.seq(Der.oid("2.16.840.1.101.3.4.3.26"));
+        };
+    }
+
+    private static byte[] derEcdsa(byte[] raw) {
+        int half = raw.length / 2;
+        return Der.seq(Der.integer(new BigInteger(1, java.util.Arrays.copyOfRange(raw, 0, half))),
+            Der.integer(new BigInteger(1, java.util.Arrays.copyOfRange(raw, half, raw.length))));
+    }
+
     public static String certificatePem(X509Certificate certificate) {
         try {
             return pem("CERTIFICATE", certificate.getEncoded());
@@ -177,7 +309,7 @@ public final class Keys {
             Der.seq(Der.utc(notBefore), Der.utc(notAfter)),
             name,
             spki,
-            Der.explicit(3, extensions(subject.uris()))
+            Der.explicit(3, extensions(subject.uris(), Der.bitString(new byte[] {(byte) 0xa0}, 5)))
         );
         Signature signer = Signature.getInstance("SHA256withRSA");
         signer.initSign(privateKey);
@@ -203,9 +335,8 @@ public final class Keys {
         return Der.seq(Der.seq(Der.oid("1.2.840.113549.1.1.1"), Der.nul()), Der.bitString(rsa));
     }
 
-    private static byte[] extensions(java.util.List<String> uris) {
+    private static byte[] extensions(java.util.List<String> uris, byte[] usage) {
         byte[] basic = Der.seq(Der.bool(false));
-        byte[] usage = Der.bitString(new byte[] {(byte) 0xa0}, 5);
         byte[] basicExt = Der.seq(Der.oid("2.5.29.19"), Der.bool(true), Der.octet(basic));
         byte[] usageExt = Der.seq(Der.oid("2.5.29.15"), Der.bool(true), Der.octet(usage));
         if (uris.isEmpty()) return Der.seq(basicExt, usageExt);

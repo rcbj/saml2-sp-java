@@ -11,12 +11,24 @@ import org.w3c.dom.Element;
 
 /** Identity-provider metadata in, and this service provider's metadata out. */
 public final class Metadata {
-    public static final List<String> ENCRYPTION_METHODS = List.of(
-        "http://www.w3.org/2009/xmlenc11#aes256-gcm",
-        "http://www.w3.org/2009/xmlenc11#aes128-gcm",
-        "http://www.w3.org/2009/xmlenc11#rsa-oaep",
-        "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"
-    );
+    /**
+     * The EncryptionMethods advertised for an RSA encryption key without the CBC opt-in: the
+     * content ciphers (AES-GCM), then the key transports (RSA-OAEP). See {@link #encryptionMethods}.
+     */
+    public static final List<String> ENCRYPTION_METHODS = encryptionMethods("RSA", false);
+
+    /**
+     * What {@link XmlEncryption#decryptElement} accepts for a decryption key of this type: the
+     * content ciphers (AES-GCM, and AES-CBC only when allowed), then the key methods of the type.
+     *
+     * @param keyType {@code RSA}, {@code EC} or {@code ML-KEM-512}/{@code -768}/{@code -1024}
+     */
+    public static List<String> encryptionMethods(String keyType, boolean allowCbc) {
+        List<String> out = new ArrayList<>(XmlEncryption.GCM_CIPHERS);
+        if (allowCbc) out.addAll(XmlEncryption.CBC_CIPHERS);
+        out.addAll(XmlEncryption.KEY_METHODS.getOrDefault(keyType, List.of()));
+        return List.copyOf(out);
+    }
 
     public static final class IdpMetadata {
         public final String entityId;
@@ -95,22 +107,51 @@ public final class Metadata {
     }
 
     public static String writeSpMetadata(String entityId, String acsUrl, X509Certificate certificate, boolean wantAssertionsSigned, String nameIdFormat) {
-        String cert = Xml.pemBody(Keys.certificatePem(certificate));
-        String keyInfo = "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + cert + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>";
-        StringBuilder methods = new StringBuilder();
-        for (String method : ENCRYPTION_METHODS) methods.append("\n      <md:EncryptionMethod Algorithm=\"").append(method).append("\"/>");
+        return writeSpMetadata(entityId, acsUrl, certificate, certificate, "RSA", false, wantAssertionsSigned, nameIdFormat);
+    }
+
+    /** This service provider's metadata from its resolved configuration. */
+    public static String writeSpMetadata(Config.Resolved config) {
+        return writeSpMetadata(config.entityId, config.acsUrl, config.certificate, config.encryptionCertificate,
+            config.decryptionKey == null ? null : config.decryptionKey.type(), config.allowCbcDecryption,
+            config.wantAssertionsSigned, config.nameIdFormat);
+    }
+
+    /**
+     * SP metadata: the signing certificate, and the encryption certificate with the
+     * EncryptionMethods accepted for its key type. An RSA or ML-KEM encryption certificate is
+     * published. An EC one is not: iya-sts refuses SP metadata holding an EC encryption key
+     * (rcbj/iya-sts#2710), so register it on iya-sts as the SP's encryption certificate instead.
+     *
+     * @param encryptionCertificate the certificate of the decryption key, or null for none
+     * @param encryptionKeyType {@code RSA}, {@code EC} or {@code ML-KEM-*}
+     */
+    public static String writeSpMetadata(String entityId, String acsUrl, X509Certificate certificate, X509Certificate encryptionCertificate,
+                                         String encryptionKeyType, boolean allowCbc, boolean wantAssertionsSigned, String nameIdFormat) {
+        String keyInfo = keyInfo(certificate);
         String signing = "    <md:KeyDescriptor use=\"signing\">\n      " + keyInfo + "\n    </md:KeyDescriptor>";
-        String encryption = "    <md:KeyDescriptor use=\"encryption\">\n      " + keyInfo + methods + "\n    </md:KeyDescriptor>";
+        String encryption = "";
+        if (encryptionCertificate != null && encryptionKeyType != null && !"EC".equals(encryptionKeyType)) {
+            StringBuilder methods = new StringBuilder();
+            for (String method : encryptionMethods(encryptionKeyType, allowCbc)) {
+                methods.append("\n      <md:EncryptionMethod Algorithm=\"").append(method).append("\"/>");
+            }
+            encryption = "\n    <md:KeyDescriptor use=\"encryption\">\n      " + keyInfo(encryptionCertificate) + methods + "\n    </md:KeyDescriptor>";
+        }
         String acs = Xml.escape(acsUrl);
         String nameId = nameIdFormat == null || nameIdFormat.isEmpty() ? "" : "\n    <md:NameIDFormat>" + Xml.escape(nameIdFormat) + "</md:NameIDFormat>";
         return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             + "<md:EntityDescriptor xmlns:md=\"" + Xml.MD + "\" xmlns:ds=\"" + Xml.DS + "\" entityID=\"" + Xml.escape(entityId) + "\">\n"
             + "  <md:SPSSODescriptor protocolSupportEnumeration=\"" + Xml.SAMLP + "\" AuthnRequestsSigned=\"true\" WantAssertionsSigned=\""
-            + wantAssertionsSigned + "\">\n" + signing + "\n" + encryption + nameId + "\n"
+            + wantAssertionsSigned + "\">\n" + signing + encryption + nameId + "\n"
             + "    <md:AssertionConsumerService Binding=\"" + Xml.BINDING_POST + "\" Location=\"" + acs + "\" index=\"0\" isDefault=\"true\"/>\n"
             + "    <md:AssertionConsumerService Binding=\"" + Xml.BINDING_REDIRECT + "\" Location=\"" + acs + "\" index=\"1\"/>\n"
             + "    <md:AssertionConsumerService Binding=\"" + Xml.BINDING_ARTIFACT + "\" Location=\"" + acs + "\" index=\"2\"/>\n"
             + "  </md:SPSSODescriptor>\n</md:EntityDescriptor>\n";
+    }
+
+    private static String keyInfo(X509Certificate certificate) {
+        return "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + Xml.pemBody(Keys.certificatePem(certificate)) + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>";
     }
 
     private static List<X509Certificate> certificatesOf(Element role, String use) {
