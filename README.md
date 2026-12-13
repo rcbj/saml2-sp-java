@@ -112,6 +112,8 @@ The PEP's credential is the same in both: a certified key and a DPoP-bound token
 
 ## Signature algorithms
 
+### Verified
+
 This library verifies every signature iya-sts can put on what it receives: the JWS on each Security Event Token (`ssf.Jws.verifyCompact`, which `SignalsReceiver` runs on every polled SET), the XML Signature on a Response, on its assertion and on an ArtifactResponse (`XmlSignature.verifySigned`, which `ResponseValidator` and `Artifact` run; each element that carries a signature is verified), and the query signature on an HTTP-Redirect Response (`Bindings.readRedirect`). The algorithm is taken from the library's own list and must fit the key, never from the message alone. `JwsAlgorithms.ASYMMETRIC` is the JWS list, `XmlSignature.SIGNATURE_ALGORITHMS` the XML list, and `XmlSignature.QUERY_ALGORITHMS`, the HTTP-Redirect list, is that same list.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -159,6 +161,37 @@ This library verifies every signature iya-sts can put on what it receives: the J
 - **iya-sts ECDSA assertions (rcbj/iya-sts#2692).** Until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a Response, because iya-sts lists only `enveloped-signature` and omits the exclusive-c14n Transform, so the assertion is canonicalized inclusively with the Response's namespaces. An ECDSA signature on the Response itself (the document root) verifies. This library follows XML Signature and does not work around it.
 - **Runtime.** Java 17 or later (bytecode 17). RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA, the composites and SHAKE256 run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), with no security provider registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA. Canonicalization is Apache Santuario (`org.apache.santuario:xmlsec` 4.0.4, Apache-2.0). Nimbus JOSE (`com.nimbusds:nimbus-jose-jwt` 10.11, Apache-2.0) only parses JSON; it verifies no signature.
 - **Interop.** `SignatureVectorsTest` and `XmlSignatureVectorsTest` run the vectors produced by iya-sts's own signer (`library/src/test/resources/sig-interop-vectors`, data only): every valid vector must verify and every altered one must be refused, and `everyListedAlgorithmHasAPassingVector` and `everyAcceptedSignatureMethodHasAPassingVector` fail if an allowed algorithm has no passing vector.
+
+### Signed by the library
+
+Every request the service provider sends is signed with its own key, `privateKey`, which must be an RSA key matching `certificate` (`Config`: "an RSA key is required"; every AuthnRequest is signed, so both are required). There is one signature algorithm and no option to change it.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `AuthnRequest` on HTTP-POST (`ServiceProvider.login` → `XmlSignature.signEnveloped`) | enveloped XML Signature: SignatureMethod `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`; CanonicalizationMethod `http://www.w3.org/2001/10/xml-exc-c14n#`; one Reference to the request's `ID` with Transforms `http://www.w3.org/2000/09/xmldsig#enveloped-signature` then `http://www.w3.org/2001/10/xml-exc-c14n#`; DigestMethod `http://www.w3.org/2001/04/xmlenc#sha256`; KeyInfo carries `certificate` as `X509Certificate`; the Signature is placed after `Issuer` | the only one | RSA; the library sets no minimum size (`generate-keys` makes 2048, 3072 or 4096 bits, default 3072) | `requestBinding` `post` |
+| `AuthnRequest` on HTTP-Redirect (`Bindings.redirectQuery`) | query signature, `SigAlg=http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (RSA PKCS#1 v1.5, SHA-256) over `SAMLRequest=…[&RelayState=…]&SigAlg=…` (SAML Bindings §3.4.4.1); the request XML itself carries no Signature | the only one | as above | `requestBinding` `redirect` |
+| `ArtifactResolve` on the SOAP back channel (`Artifact.resolveArtifact` → `XmlSignature.signEnveloped`) | as the HTTP-POST row | the only one | as above | `responseBinding` `artifact` |
+| The self-signed service-provider certificate (`Keys.createSelfSigned`, run by `Cli generate-keys`) | `sha256WithRSAEncryption` (`SHA256withRSA`) | the only one | a new RSA key of 2048, 3072 or 4096 bits | `--bits`, default 3072 |
+| TLS client authentication on the Shared Signals stream (the artifact back channel sends no client certificate) | the JDK TLS stack signs the handshake; the library does not | — | `ssf.clientKey` (PKCS#8 RSA or EC, PKCS#1 RSA, SEC 1 EC P-256) or, without it, `privateKey` | `ssf.clientCertificate` / `ssf.clientKey` |
+
+- The library sends no LogoutRequest or LogoutResponse, and the SP metadata `Metadata.writeSpMetadata` writes is unsigned (it declares `AuthnRequestsSigned="true"`).
+- The embedded PEP (a `pep` section) signs its own RFC 7523 assertion and DPoP proofs in the optional `com.iyasec:iya-pep` package, not here: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more, from `pep.assertionKey`. `SamlPep` refuses a PEP key that is `privateKey`.
+
+## Encryption algorithms
+
+The library decrypts; it never encrypts. Decryption is `XmlEncryption.decryptElement` with `privateKey` (the same RSA key that signs).
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| `saml:EncryptedAssertion` in a Response (`ResponseValidator`) | `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (DigestMethod SHA-1 only, the default when absent); `http://www.w3.org/2009/xmlenc11#rsa-oaep` with DigestMethod `http://www.w3.org/2000/09/xmldsig#sha1`, `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384` or `http://www.w3.org/2001/04/xmlenc#sha512` and MGF `http://www.w3.org/2009/xmlenc11#mgf1sha1`/`mgf1sha256`/`mgf1sha384`/`mgf1sha512` (MGF1 with SHA-1 when absent). The OAEP digest and the MGF1 hash must be the same; no `OAEPparams` label. The first `xenc:EncryptedKey` inside the element is used | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (96-bit IV, 128-bit tag); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` | RSA PKCS#1 v1.5 key transport (`xmlenc#rsa-1_5`), key agreement (ECDH-ES, DH) and AES key wrap (`kw-aes*`), any other content algorithm (3DES included), an OAEP digest that differs from its MGF1 hash, a content key of the wrong length | `wantAssertionsEncrypted` (default `false`) refuses an unencrypted assertion |
+| `saml:EncryptedID` in the assertion's Subject | as above | as above | as above | — |
+| `saml:EncryptedAttribute` in an AttributeStatement | as above | as above | as above | — |
+
+- **Published encryption key.** `Metadata.writeSpMetadata` (`Cli metadata`) publishes `certificate` twice, in `KeyDescriptor use="signing"` and `use="encryption"`; the encryption descriptor lists `EncryptionMethod`s `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep` and `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (`Metadata.ENCRYPTION_METHODS`). AES-192-GCM and AES-CBC are accepted on receipt but not advertised.
+- **AES-CBC** is accepted because XML Encryption 1.1 still allows it; it has no integrity of its own. The decrypted assertion must still be signed (by itself or by the Response, or authenticated by the artifact back channel) before it is used.
+- No JWE is sent or accepted. TLS is the JDK's (`javax.net.ssl`, `Backchannel`).
+
+**Other cryptography:** request and `ArtifactResolve` IDs are `_` + 20 bytes from `java.security.SecureRandom`; the artifact's SourceID is checked as the SHA-1 of the identity provider's entityID (SAML Bindings §3.6.4, an identifier, compared with `MessageDigest.isEqual`); assertion ids are remembered until they expire (`MemoryReplayCache`, no hashing).
 
 ## Errors
 
