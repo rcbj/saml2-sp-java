@@ -5,7 +5,6 @@ package com.iyasec.saml;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivateKey;
-import java.security.Signature;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -109,12 +108,23 @@ public final class Bindings {
     }
 
     public static String redirectQuery(String param, String xml, String relayState, PrivateKey key) {
+        SpKey signer = SpKey.of(key);
+        return redirectQuery(param, xml, relayState, signer, signer.choose(null));
+    }
+
+    /**
+     * The HTTP-Redirect query (SAML Bindings section 3.4.4.1): the deflated message, RelayState,
+     * SigAlg, and the Signature over those percent-encoded octets.
+     *
+     * @param sigAlg the SignatureMethod URI ({@link SpKey#choose})
+     */
+    public static String redirectQuery(String param, String xml, String relayState, SpKey key, String sigAlg) {
         String encoded = Base64.getEncoder().encodeToString(deflateRaw(xml.getBytes(StandardCharsets.UTF_8)));
         StringBuilder signed = new StringBuilder();
         signed.append(param).append('=').append(uriEscape(encoded));
         if (relayState != null) signed.append("&RelayState=").append(uriEscape(relayState));
-        signed.append("&SigAlg=").append(uriEscape(XmlSignature.RSA_SHA256));
-        String signature = Base64.getEncoder().encodeToString(sign(key, "SHA256withRSA", signed.toString().getBytes(StandardCharsets.UTF_8)));
+        signed.append("&SigAlg=").append(uriEscape(sigAlg));
+        String signature = Base64.getEncoder().encodeToString(key.sign(sigAlg, signed.toString().getBytes(StandardCharsets.UTF_8)));
         return signed + "&Signature=" + uriEscape(signature);
     }
 
@@ -199,19 +209,5 @@ public final class Bindings {
             + Xml.escape(title == null || title.isEmpty() ? "Signing in" : title) + "</title></head>\n  <body>\n    <form method=\"post\" action=\""
             + Xml.escape(action) + "\">\n      " + inputs + "\n      <noscript><p>Your browser is not running scripts. Press Continue to go on.</p></noscript>\n"
             + "      <button type=\"submit\">Continue</button>\n    </form>" + script + "\n  </body>\n</html>\n";
-    }
-
-    static byte[] sign(PrivateKey key, String algorithm, byte[] data) {
-        try {
-            Signature signature = Signature.getInstance(algorithm);
-            signature.initSign(key);
-            signature.update(data);
-            return signature.sign();
-        } catch (SamlError err) {
-            throw err;
-        } catch (Exception err) {
-            Caught.error(err);
-            throw new SamlError("signature", "the signature could not be produced: " + err.getMessage(), err);
-        }
     }
 }

@@ -46,16 +46,16 @@ public final class XmlSignature {
      * The SignatureMethod URIs accepted on an XML signature, and what verifies each:
      * a JDK RSA or ECDSA name, or the ML-DSA / SLH-DSA parameter set (pure, empty context).
      */
-    public static final Map<String, String> SIGNATURE_ALGORITHMS = Map.of(
-        RSA_SHA256, "SHA256withRSA",
-        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "SHA384withRSA",
-        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "SHA512withRSA",
-        ECDSA_SHA256, "SHA256withECDSA",
-        ECDSA_SHA384, "SHA384withECDSA",
-        ML_DSA_44, "ML-DSA-44",
-        ML_DSA_65, "ML-DSA-65",
-        ML_DSA_87, "ML-DSA-87",
-        SLH_DSA_SHA2_128S, "SLH-DSA-SHA2-128s"
+    public static final Map<String, String> SIGNATURE_ALGORITHMS = Map.ofEntries(
+        Map.entry(RSA_SHA256, "SHA256withRSA"),
+        Map.entry("http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "SHA384withRSA"),
+        Map.entry("http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "SHA512withRSA"),
+        Map.entry(ECDSA_SHA256, "SHA256withECDSA"),
+        Map.entry(ECDSA_SHA384, "SHA384withECDSA"),
+        Map.entry(ML_DSA_44, "ML-DSA-44"),
+        Map.entry(ML_DSA_65, "ML-DSA-65"),
+        Map.entry(ML_DSA_87, "ML-DSA-87"),
+        Map.entry(SLH_DSA_SHA2_128S, "SLH-DSA-SHA2-128s")
     );
     /**
      * The SigAlg values accepted on an HTTP-Redirect query signature: the same map as
@@ -68,7 +68,8 @@ public final class XmlSignature {
         "ML-DSA-44", "2.16.840.1.101.3.4.3.17",
         "ML-DSA-65", "2.16.840.1.101.3.4.3.18",
         "ML-DSA-87", "2.16.840.1.101.3.4.3.19",
-        "SLH-DSA-SHA2-128s", "2.16.840.1.101.3.4.3.20"
+        "SLH-DSA-SHA2-128s", "2.16.840.1.101.3.4.3.20",
+        "SLH-DSA-SHAKE-128s", "2.16.840.1.101.3.4.3.26"
     );
     public static final Map<String, String> DIGEST_ALGORITHMS = Map.of(
         SHA256, "SHA-256",
@@ -202,12 +203,25 @@ public final class XmlSignature {
     }
 
     public static String signEnveloped(String xml, String elementId, PrivateKey key, X509Certificate certificate) {
+        SpKey signer = SpKey.of(key);
+        return signEnveloped(xml, elementId, signer, signer.choose(null), certificate);
+    }
+
+    /**
+     * Signs the element with this ID: an enveloped signature placed after its Issuer, one
+     * Reference ({@code #ID}, enveloped-signature and exclusive C14N), exclusive C14N of
+     * SignedInfo, the digest {@link SpKey#digestFor} names, and the certificate in KeyInfo.
+     *
+     * @param method the SignatureMethod URI ({@link SpKey#choose})
+     */
+    public static String signEnveloped(String xml, String elementId, SpKey key, String method, X509Certificate certificate) {
         Document document = Xml.parse(xml, "the message to sign");
         Element target = elementById(document.getDocumentElement(), elementId);
         if (target == null) throw new SamlError("signature", "no element has ID " + elementId);
         byte[] reference = canonicalize(target, EXC_C14N, null);
-        String digest = Base64.getEncoder().encodeToString(digest("SHA-256", reference));
-        Element signature = signatureElement(document, elementId, digest, certificate);
+        String digestMethod = SpKey.digestFor(method);
+        String digest = Base64.getEncoder().encodeToString(digest(DIGEST_ALGORITHMS.get(digestMethod), reference));
+        Element signature = signatureElement(document, elementId, method, digestMethod, digest, certificate);
         Element issuer = null;
         for (Element candidate : Xml.children(target, Xml.SAML, "Issuer")) {
             issuer = candidate;
@@ -218,7 +232,7 @@ public final class XmlSignature {
         Element signedInfo = Xml.children(signature, Xml.DS, "SignedInfo").get(0);
         byte[] signedBytes = canonicalize(signedInfo, EXC_C14N, null);
         Xml.children(signature, Xml.DS, "SignatureValue").get(0).setTextContent(
-            Base64.getEncoder().encodeToString(Bindings.sign(key, "SHA256withRSA", signedBytes)));
+            Base64.getEncoder().encodeToString(key.sign(method, signedBytes)));
         return Xml.serialize(document.getDocumentElement());
     }
 
@@ -352,7 +366,8 @@ public final class XmlSignature {
         }
     }
 
-    private static Element signatureElement(Document document, String elementId, String digest, X509Certificate certificate) {
+    private static Element signatureElement(Document document, String elementId, String signatureMethod, String digestAlgorithm,
+                                            String digest, X509Certificate certificate) {
         Element signature = el(document, "Signature");
         Element signedInfo = el(document, "SignedInfo");
         signature.appendChild(signedInfo);
@@ -360,7 +375,7 @@ public final class XmlSignature {
         c14n.setAttribute("Algorithm", EXC_C14N);
         signedInfo.appendChild(c14n);
         Element method = el(document, "SignatureMethod");
-        method.setAttribute("Algorithm", RSA_SHA256);
+        method.setAttribute("Algorithm", signatureMethod);
         signedInfo.appendChild(method);
         Element ref = el(document, "Reference");
         ref.setAttribute("URI", "#" + elementId);
@@ -374,7 +389,7 @@ public final class XmlSignature {
         exc.setAttribute("Algorithm", EXC_C14N);
         transforms.appendChild(exc);
         Element digestMethod = el(document, "DigestMethod");
-        digestMethod.setAttribute("Algorithm", SHA256);
+        digestMethod.setAttribute("Algorithm", digestAlgorithm);
         ref.appendChild(digestMethod);
         Element digestValue = el(document, "DigestValue");
         digestValue.setTextContent(digest);

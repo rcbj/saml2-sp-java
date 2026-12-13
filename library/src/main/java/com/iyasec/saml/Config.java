@@ -10,7 +10,6 @@ import java.nio.file.Path;
 import java.security.PrivateKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.security.interfaces.RSAPrivateKey;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -49,12 +48,28 @@ public final class Config {
         public final String ssfClientCertificate;
         /** The receiver's own TLS client key (PEM), or null to use the SP key. */
         public final String ssfClientKey;
+        /** The service provider's signing key (RSA, EC, ML-DSA or SLH-DSA); {@link #privateKey} is its JDK form, null for a post-quantum key. */
+        public final SpKey signingKey;
+        /** The SignatureMethod URI every AuthnRequest, Redirect query and ArtifactResolve is signed with. */
+        public final String signatureAlgorithm;
+        /** The key that decrypts assertions, NameIDs and attributes, or null when there is none. */
+        public final XmlEncryption.DecryptionKey decryptionKey;
+        /** The certificate SP metadata publishes as {@code use="encryption"}, or null. */
+        public final X509Certificate encryptionCertificate;
+        /** Whether AES-CBC encrypted content is accepted (off by default: it has no integrity of its own). */
+        public final boolean allowCbcDecryption;
 
         Resolved(String entityId, String acsUrl, PrivateKey privateKey, String privateKeyPem, X509Certificate certificate,
                  String certificatePem, String idpMetadata, String requestBinding, String responseBinding, int clockSkewMs,
                  boolean wantAssertionsSigned, boolean wantAssertionsEncrypted, boolean allowUnsolicited, String idpCa,
                  String idpEntityId, String nameIdFormat, Boolean signals, Map<String, Object> pep,
-                 String ssfClientCertificate, String ssfClientKey) {
+                 String ssfClientCertificate, String ssfClientKey, SpKey signingKey, String signatureAlgorithm,
+                 XmlEncryption.DecryptionKey decryptionKey, X509Certificate encryptionCertificate, boolean allowCbcDecryption) {
+            this.signingKey = signingKey;
+            this.signatureAlgorithm = signatureAlgorithm;
+            this.decryptionKey = decryptionKey;
+            this.encryptionCertificate = encryptionCertificate;
+            this.allowCbcDecryption = allowCbcDecryption;
             this.entityId = entityId;
             this.acsUrl = acsUrl;
             this.privateKey = privateKey;
@@ -93,12 +108,12 @@ public final class Config {
         if (!(config.get("privateKey") instanceof String) || !(config.get("certificate") instanceof String)) {
             throw new SamlError("config", "privateKey and certificate are required: every AuthnRequest is signed");
         }
-        PrivateKey privateKey;
+        SpKey signingKey;
         X509Certificate certificate;
         try {
             String keyPem = material((String) config.get("privateKey"), base, "privateKey");
             String certPem = material((String) config.get("certificate"), base, "certificate");
-            privateKey = Keys.loadPrivateKey(keyPem);
+            signingKey = SpKey.fromPem(keyPem);
             certificate = Keys.loadCertificate(certPem);
         } catch (SamlError err) {
             throw err;
@@ -106,10 +121,35 @@ public final class Config {
             Caught.error(err);
             throw new SamlError("config", "the private key or certificate cannot be read: " + err.getMessage(), err);
         }
-        if (!(privateKey instanceof RSAPrivateKey)) {
-            throw new SamlError("config", "the private key is " + privateKey.getAlgorithm() + "; an RSA key is required");
+        if (!signingKey.matches(certificate)) throw new SamlError("config", "the certificate is not for the private key");
+        PrivateKey privateKey = signingKey.jdkPrivateKey();
+        Object algRaw = config.get("signatureAlgorithm");
+        if (algRaw != null && !(algRaw instanceof String)) throw new SamlError("config", "signatureAlgorithm must be a SignatureMethod URI");
+        String signatureAlgorithm = signingKey.choose((String) algRaw);
+        XmlEncryption.DecryptionKey decryptionKey = null;
+        X509Certificate encryptionCertificate = null;
+        boolean encKey = config.get("encryptionKey") instanceof String;
+        boolean encCert = config.get("encryptionCertificate") instanceof String;
+        if (encKey != encCert) throw new SamlError("config", "encryptionKey and encryptionCertificate go together: set both or neither");
+        if (encKey) {
+            try {
+                decryptionKey = XmlEncryption.DecryptionKey.fromPem(material((String) config.get("encryptionKey"), base, "encryptionKey"));
+                encryptionCertificate = Keys.loadCertificate(material((String) config.get("encryptionCertificate"), base, "encryptionCertificate"));
+            } catch (SamlError err) {
+                throw err;
+            } catch (Exception err) {
+                Caught.error(err);
+                throw new SamlError("config", "the encryption key or certificate cannot be read: " + err.getMessage(), err);
+            }
+            if (!decryptionKey.matches(encryptionCertificate)) throw new SamlError("config", "encryptionCertificate is not for encryptionKey");
+        } else if ("RSA".equals(signingKey.describe())) {
+            // An RSA signing key also decrypts (RSA-OAEP), as before; any other signing key does not.
+            decryptionKey = XmlEncryption.DecryptionKey.fromPem(signingKey.pem());
+            encryptionCertificate = certificate;
         }
-        if (!Keys.sameKey(privateKey, certificate)) throw new SamlError("config", "the certificate is not for the private key");
+        if (privateKey == null && config.get("ssf") instanceof Map<?, ?> && ssfClient(config.get("ssf"), base) == null) {
+            throw new SamlError("config", "the " + signingKey.describe() + " privateKey cannot be a TLS client key: set ssf.clientCertificate and ssf.clientKey");
+        }
         Object idpRaw = config.get("idpMetadata");
         if (!(idpRaw instanceof String idpMetadata) || idpMetadata.isBlank()) throw new SamlError("config", "idpMetadata is required");
         idpMetadata = expand(idpMetadata.strip());
@@ -131,12 +171,13 @@ public final class Config {
         String[] ssfClient = ssfClient(config.get("ssf"), base);
         Map<String, Object> pep = PepSection.section(config, base, idpCa == null ? "" : idpCa);
         return new Resolved(
-            entityId, acsUrl, privateKey, Keys.privateKeyPem(privateKey), certificate, Keys.certificatePem(certificate),
+            entityId, acsUrl, privateKey, privateKey == null ? signingKey.pem() : Keys.privateKeyPem(privateKey), certificate, Keys.certificatePem(certificate),
             idpMetadata, oneOf(config.get("requestBinding"), REQUEST, "redirect", "requestBinding"),
             oneOf(config.get("responseBinding"), RESPONSE, "post", "responseBinding"), skew.intValue() * 1000,
             flag(config, "wantAssertionsSigned", true), flag(config, "wantAssertionsEncrypted", false),
             flag(config, "allowUnsolicited", false), idpCa, idpEntityId, nameIdFormat, signals, pep,
-            ssfClient == null ? null : ssfClient[0], ssfClient == null ? null : ssfClient[1]
+            ssfClient == null ? null : ssfClient[0], ssfClient == null ? null : ssfClient[1],
+            signingKey, signatureAlgorithm, decryptionKey, encryptionCertificate, flag(config, "allowCbcDecryption", false)
         );
     }
 
