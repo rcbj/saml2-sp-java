@@ -51,7 +51,7 @@
     <dependency>
       <groupId>com.nimbusds</groupId>
       <artifactId>nimbus-jose-jwt</artifactId>
-      <version>10.11</version>
+      <version>10.11.1</version>
     </dependency>
     <dependency>
       <groupId>com.iyasec</groupId>
@@ -80,7 +80,7 @@
       </plugin>
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.6.1</version>
+        <version>3.7.0</version>
       </plugin>
       <plugin>
         <!-- StubIdp: a test fixture this module's tests and the demo's share. It is
