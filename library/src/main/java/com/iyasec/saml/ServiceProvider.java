@@ -138,7 +138,7 @@ public final class ServiceProvider {
     }
 
     public String metadata() {
-        return Metadata.writeSpMetadata(config.entityId, config.acsUrl, config.certificate, config.wantAssertionsSigned, config.nameIdFormat);
+        return Metadata.writeSpMetadata(config);
     }
 
     public LoginRequest login() {
@@ -183,13 +183,13 @@ public final class ServiceProvider {
         request.binding = binding;
         request.responseBinding = response;
         if ("redirect".equals(binding)) {
-            String query = Bindings.redirectQuery("SAMLRequest", xml, options.relayState, config.privateKey);
+            String query = Bindings.redirectQuery("SAMLRequest", xml, options.relayState, config.signingKey, config.signatureAlgorithm);
             String join = destination.contains("?") ? "&" : "?";
             request.url = destination + join + query;
             request.xml = xml;
             return request;
         }
-        String signed = XmlSignature.signEnveloped(xml, elementId, config.privateKey, config.certificate);
+        String signed = XmlSignature.signEnveloped(xml, elementId, config.signingKey, config.signatureAlgorithm, config.certificate);
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("SAMLRequest", Base64.getEncoder().encodeToString(signed.getBytes(StandardCharsets.UTF_8)));
         if (options.relayState != null) fields.put("RelayState", options.relayState);
@@ -216,15 +216,15 @@ public final class ServiceProvider {
         Map<String, String> form = "POST".equals(verb) ? formOf(body) : Map.of();
         List<String> expected = requestIds(requestId);
         ResponseValidator.Context ctx = new ResponseValidator.Context(
-            config.entityId, config.acsUrl, identity.entityId, identity.signingCertificates, config.privateKey,
+            config.entityId, config.acsUrl, identity.entityId, identity.signingCertificates, config.decryptionKey,
             config.clockSkewMs, config.wantAssertionsSigned, config.wantAssertionsEncrypted, config.allowUnsolicited,
-            replayCache, expected, null
+            replayCache, expected, null, config.allowCbcDecryption
         );
         String samlArt = form.get("SAMLart") != null ? form.get("SAMLart") : query.get("SAMLart");
         if (samlArt != null) {
             Artifact.Resolved resolved = Artifact.resolveArtifact(
                 samlArt, config.entityId, identity.entityId, identity.artifactResolutionServices,
-                identity.signingCertificates, config.privateKey, config.certificate, tls()
+                identity.signingCertificates, config.signingKey, config.signatureAlgorithm, config.certificate, tls()
             );
             String relay = form.containsKey("SAMLart") ? form.get("RelayState") : query.get("RelayState");
             return ResponseValidator.validate(new ResponseValidator.Received(

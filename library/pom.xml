@@ -36,6 +36,14 @@
   </properties>
   <dependencies>
     <dependency>
+      <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1 and
+           SHAKE256 for signature verification, through the lightweight API (no provider
+           is registered). Bouncy Castle Licence (MIT-style). -->
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcprov-jdk18on</artifactId>
+      <version>1.87</version>
+    </dependency>
+    <dependency>
       <groupId>org.apache.santuario</groupId>
       <artifactId>xmlsec</artifactId>
       <version>4.0.4</version>

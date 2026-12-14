@@ -21,10 +21,26 @@ public final class ResponseValidator {
     public record Received(String xml, Element response, String binding, String relayState, boolean authenticatedByBinding) {}
 
     public record Context(String entityId, String acsUrl, String idpEntityId, List<X509Certificate> idpCertificates,
-                          PrivateKey decryptionKey, int clockSkewMs, boolean wantAssertionsSigned, boolean wantAssertionsEncrypted,
-                          boolean allowUnsolicited, MemoryReplayCache replayCache, List<String> expectedRequestIds, Instant now) {}
+                          XmlEncryption.DecryptionKey decryptionKey, int clockSkewMs, boolean wantAssertionsSigned, boolean wantAssertionsEncrypted,
+                          boolean allowUnsolicited, MemoryReplayCache replayCache, List<String> expectedRequestIds, Instant now,
+                          boolean allowCbcDecryption) {
+        /** The context before #78: a JDK decryption key (RSA or EC), and AES-CBC refused. */
+        public Context(String entityId, String acsUrl, String idpEntityId, List<X509Certificate> idpCertificates,
+                       PrivateKey decryptionKey, int clockSkewMs, boolean wantAssertionsSigned, boolean wantAssertionsEncrypted,
+                       boolean allowUnsolicited, MemoryReplayCache replayCache, List<String> expectedRequestIds, Instant now) {
+            this(entityId, acsUrl, idpEntityId, idpCertificates, decryptionKey == null ? null : XmlEncryption.DecryptionKey.of(decryptionKey),
+                clockSkewMs, wantAssertionsSigned, wantAssertionsEncrypted, allowUnsolicited, replayCache, expectedRequestIds, now, false);
+        }
+    }
 
     private ResponseValidator() {}
+
+    private static String decrypt(Element encrypted, Context ctx) {
+        if (ctx.decryptionKey == null) {
+            throw new SamlError("decryption", "the response carries encrypted content, and this service provider has no decryption key (encryptionKey, or an RSA privateKey)");
+        }
+        return XmlEncryption.decryptElement(encrypted, ctx.decryptionKey, ctx.allowCbcDecryption);
+    }
 
     public static SamlLogin validate(Received received, Context ctx) {
         long now = (ctx.now == null ? Instant.now() : ctx.now).toEpochMilli();
@@ -72,7 +88,7 @@ public final class ResponseValidator {
         }
         Element assertion;
         if (!encrypted.isEmpty()) {
-            String assertionXml = XmlEncryption.decryptElement(encrypted.get(0), ctx.decryptionKey);
+            String assertionXml = decrypt(encrypted.get(0), ctx);
             var doc = Xml.parse(assertionXml, "the decrypted assertion");
             Xml.assertUniqueIds(doc);
             assertion = doc.getDocumentElement();
@@ -96,7 +112,7 @@ public final class ResponseValidator {
         Element nameId = Xml.child(subject, Xml.SAML, "NameID");
         Element encryptedId = Xml.child(subject, Xml.SAML, "EncryptedID");
         if (nameId == null && encryptedId != null) {
-            nameId = Xml.parse(XmlEncryption.decryptElement(encryptedId, ctx.decryptionKey), "the decrypted NameID").getDocumentElement();
+            nameId = Xml.parse(decrypt(encryptedId, ctx), "the decrypted NameID").getDocumentElement();
             if (!(Xml.SAML.equals(nameId.getNamespaceURI()) && "NameID".equals(nameId.getLocalName()))) {
                 invalid("the EncryptedID does not hold a NameID");
             }
@@ -167,7 +183,7 @@ public final class ResponseValidator {
         for (Element statement : Xml.children(assertion, Xml.SAML, "AttributeStatement")) {
             List<Element> decrypted = new ArrayList<>();
             for (Element enc : Xml.children(statement, Xml.SAML, "EncryptedAttribute")) {
-                Element element = Xml.parse(XmlEncryption.decryptElement(enc, ctx.decryptionKey), "the decrypted attribute").getDocumentElement();
+                Element element = Xml.parse(decrypt(enc, ctx), "the decrypted attribute").getDocumentElement();
                 if (!(Xml.SAML.equals(element.getNamespaceURI()) && "Attribute".equals(element.getLocalName()))) {
                     invalid("an EncryptedAttribute does not hold an Attribute");
                 }

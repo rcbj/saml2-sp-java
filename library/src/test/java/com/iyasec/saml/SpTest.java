@@ -267,12 +267,17 @@ class SpTest {
     @Test
     void decryptsAnEncryptedAssertion() {
         ServiceProvider sp = ServiceProvider.create(config(null));
+        ServiceProvider cbc = ServiceProvider.create(config(map("allowCbcDecryption", true)));
         for (String cipher : List.of("aes-256-gcm", "aes-128-cbc")) {
             String made = StubIdp.signedAssertion(Map.of("inResponseTo", "_r")).get("xml");
-            SamlLogin who = post(sp, StubIdp.responseXml(map("inResponseTo", "_r", "sign", true, "assertion", StubIdp.encryptAssertion(made, cipher, "mgf1p", "EncryptedAssertion"))), "_r", null);
+            SamlLogin who = post(cipher.endsWith("cbc") ? cbc : sp, StubIdp.responseXml(map("inResponseTo", "_r", "sign", true, "assertion", StubIdp.encryptAssertion(made, cipher, "mgf1p", "EncryptedAssertion"))), "_r", null);
             assertEquals("alice-1234", who.nameId);
             assertTrue(who.encrypted);
         }
+        // AES-CBC is refused unless the configuration allows it (#78).
+        String cbcMade = StubIdp.signedAssertion(Map.of("inResponseTo", "_r")).get("xml");
+        rejects(() -> post(sp, StubIdp.responseXml(map("inResponseTo", "_r", "sign", true, "assertion", StubIdp.encryptAssertion(cbcMade, "aes-128-cbc", "mgf1p", "EncryptedAssertion"))), "_r", null),
+            "decryption", "allowCbcDecryption");
         String made = StubIdp.signedAssertion(Map.of("inResponseTo", "_r")).get("xml");
         assertEquals("alice-1234", post(sp, StubIdp.responseXml(map("inResponseTo", "_r", "assertion", StubIdp.encryptAssertion(made, "aes-256-gcm", "oaep256", "EncryptedAssertion"))), "_r", null).nameId);
     }
