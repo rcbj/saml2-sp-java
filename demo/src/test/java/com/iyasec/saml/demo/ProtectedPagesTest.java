@@ -277,7 +277,7 @@ class ProtectedPagesTest {
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
             if ("POST".equals(method) || "DELETE".equals(method)) builder.method(method, HttpRequest.BodyPublishers.noBody());
             else builder.GET();
-            if (setId != null) builder.header("cookie", "aset=" + setId);
+            if (setId != null) builder.header("cookie", "saml2_sp_java_aset=" + setId);
             HttpResponse<String> response = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
             return new Answer(response.statusCode(), response.body());
         }

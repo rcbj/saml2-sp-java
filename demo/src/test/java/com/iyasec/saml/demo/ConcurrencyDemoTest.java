@@ -199,19 +199,19 @@ class ConcurrencyDemoTest {
         String pending = null;
         for (int i = 0; i < 2; i++) {
             List<String> jar = new ArrayList<>();
-            if (accountSet != null) jar.add("aset=" + accountSet);
-            if (pending != null) jar.add("saml_pending=" + pending);
+            if (accountSet != null) jar.add("saml2_sp_java_aset=" + accountSet);
+            if (pending != null) jar.add("saml2_sp_java_pending=" + pending);
             HttpRequest.Builder login = request("/login", null);
             if (!jar.isEmpty()) login.header("cookie", String.join("; ", jar));
             HttpResponse<String> answer = HTTP.send(login.GET().build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(302, answer.statusCode(), answer.body());
-            pending = cookieValue(answer, "saml_pending");
+            pending = cookieValue(answer, "saml2_sp_java_pending");
         }
         Map<String, Object> sealed = asMap(app.unseal(java.net.URLDecoder.decode(pending, StandardCharsets.UTF_8)));
         List<?> ids = (List<?>) sealed.get("ids");
         String requestA = String.valueOf(ids.get(1));
         String requestB = String.valueOf(ids.get(0));
-        String jar = "saml_pending=" + pending;
+        String jar = "saml2_sp_java_pending=" + pending;
         CyclicBarrier barrier = new CyclicBarrier(2);
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
@@ -221,7 +221,7 @@ class ConcurrencyDemoTest {
             String keptSet = null;
             for (HttpResponse<String> answer : List.of(a.get(), b.get())) {
                 assertEquals(303, answer.statusCode(), answer.body());
-                String set = cookieValue(answer, "aset");
+                String set = cookieValue(answer, "saml2_sp_java_aset");
                 if (set != null && !set.isEmpty()) {
                     kept++;
                     keptSet = java.net.URLDecoder.decode(set, StandardCharsets.UTF_8);
@@ -314,7 +314,7 @@ class ConcurrencyDemoTest {
 
     private HttpRequest.Builder request(String path, String set) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + path));
-        if (set != null) builder.header("cookie", "aset=" + set);
+        if (set != null) builder.header("cookie", "saml2_sp_java_aset=" + set);
         return builder;
     }
 }
