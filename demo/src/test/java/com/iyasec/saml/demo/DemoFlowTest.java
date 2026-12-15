@@ -208,7 +208,7 @@ class DemoFlowTest {
             return "/u/acct-" + user + "/";
         }
 
-        /** Plants one account and its aset cookie. The receiver's index is the same object the PEP asks. */
+        /** Plants one account and its saml2_sp_java_aset cookie. The receiver's index is the same object the PEP asks. */
         String plant(String user) {
             SamlLogin login = new SamlLogin();
             login.nameId = "_transient-" + user;
@@ -227,7 +227,7 @@ class DemoFlowTest {
                 app.accountSets.put(setId, new ArrayList<>(List.of(sid)));
             }
             app.tracked.add(MemorySessionIndex.trackedFrom(sid, login, null, Instant.ofEpochMilli(until)));
-            return "aset=" + setId;
+            return "saml2_sp_java_aset=" + setId;
         }
 
         void waitReady() throws Exception {
