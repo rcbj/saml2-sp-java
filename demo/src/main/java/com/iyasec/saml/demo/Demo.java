@@ -62,6 +62,10 @@ public final class Demo {
         "post", "HTTP-POST", "redirect", "HTTP-Redirect", "artifact", "HTTP-Artifact");
     private static final int SESSION_MS = 8 * 3600_000;
     private static final int MAX_SESSIONS = 10_000;
+    // Browsers do not separate cookies by port, so two demos on one host must not share a
+    // cookie name: each of this demo's is named after the repository.
+    static final String SESSION_COOKIE = "saml2_sp_java_aset";
+    static final String PENDING_COOKIE = "saml2_sp_java_pending";
     private static final int PENDING_SECONDS = 600;
     private static final int MAX_BODY = 512 * 1024;
     private static final int LOG_SIZE = 25;
@@ -199,7 +203,7 @@ public final class Demo {
         final Map<String, List<String>> accountSets = new LinkedHashMap<>();
         final Map<String, Set<Stream>> listeners = new LinkedHashMap<>();
         final Map<String, String> verificationsAsked = new LinkedHashMap<>();
-        // Each browser's sign-in attempt (the saml_pending cookie's "attempt")
+        // Each browser's sign-in attempt (the saml2_sp_java_pending cookie's "attempt")
         // that has already produced a session, until that cookie would have
         // expired. Read and written only under state.
         final Map<String, Long> finishedAttempts = new LinkedHashMap<>();
@@ -359,7 +363,7 @@ public final class Demo {
                 return;
             }
             if ("/".equals(path) && "GET".equals(method)) {
-                List<Held> first = accountsOfSet(cookies(exchange).get("aset"));
+                List<Held> first = accountsOfSet(cookies(exchange).get(SESSION_COOKIE));
                 if (!first.isEmpty()) {
                     String gone = query.containsKey("gone") ? "?gone=1" : "";
                     redirect(exchange, "/u/" + first.get(0).session.account + "/" + gone, 303, null, started);
@@ -388,7 +392,7 @@ public final class Demo {
                     headers.put("content-security-policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
                 }
                 String shown = gone != null && session == null ? gone : problem;
-                send(exchange, 200, home(session, sp, shown, tab, notice, accountsOfSet(cookies(exchange).get("aset")), gone).getBytes(StandardCharsets.UTF_8), headers, null, started);
+                send(exchange, 200, home(session, sp, shown, tab, notice, accountsOfSet(cookies(exchange).get(SESSION_COOKIE)), gone).getBytes(StandardCharsets.UTF_8), headers, null, started);
                 return;
             }
             if ("/saml/metadata".equals(path) && "GET".equals(method)) {
@@ -428,13 +432,13 @@ public final class Demo {
                 return;
             }
             if ("/logout".equals(path) && "POST".equals(method)) {
-                List<Held> all = accountsOfSet(cookies(exchange).get("aset"));
+                List<Held> all = accountsOfSet(cookies(exchange).get(SESSION_COOKIE));
                 for (Held item : all) {
                     synchronized (state) { endSession(item.sid); }
                     dropTracked(item.sid);
                     tell(item.sid, "signed-out", Map.of());
                 }
-                redirect(exchange, "/", 303, List.of(cookie("aset", "", "/", 0, "Lax")), started);
+                redirect(exchange, "/", 303, List.of(cookie(SESSION_COOKIE, "", "/", 0, "Lax")), started);
                 return;
             }
             if ("/attribute-protected".equals(path) || orderId(path) != null) {
@@ -519,7 +523,7 @@ public final class Demo {
         }
 
         Held current(HttpExchange exchange) {
-            List<Held> accounts = accountsOfSet(cookies(exchange).get("aset"));
+            List<Held> accounts = accountsOfSet(cookies(exchange).get(SESSION_COOKIE));
             return accounts.isEmpty() ? null : accounts.get(0);
         }
 
@@ -621,7 +625,7 @@ public final class Demo {
             var request = sp.login(options);
             Map<String, String> jar = cookies(exchange);
             List<String> before = new ArrayList<>();
-            Object pendingRaw = unseal(jar.get("saml_pending"));
+            Object pendingRaw = unseal(jar.get(PENDING_COOKIE));
             Map<String, Object> previous = asMap(pendingRaw);
             if (previous != null && previous.get("ids") instanceof List<?> ids) {
                 for (Object id : ids) if (id != null) before.add(String.valueOf(id));
@@ -638,12 +642,12 @@ public final class Demo {
             // session and the rest are discarded (see join).
             pendingBody.put("attempt", previous != null && previous.get("attempt") instanceof String earlier && !earlier.isEmpty()
                 ? earlier : b64(random(18)));
-            String setNow = jar.get("aset");
+            String setNow = jar.get(SESSION_COOKIE);
             synchronized (state) {
                 if (setNow != null && accountSets.containsKey(setNow)) pendingBody.put("set", setNow);
             }
             String acsPath = acsPath(sp);
-            String pending = cookie("saml_pending", sealed(pendingBody), acsPath, PENDING_SECONDS, "None");
+            String pending = cookie(PENDING_COOKIE, sealed(pendingBody), acsPath, PENDING_SECONDS, "None");
             if ("redirect".equals(request.binding)) {
                 redirect(exchange, request.url, 302, List.of(pending), started);
                 return;
@@ -659,10 +663,10 @@ public final class Demo {
             ServiceProvider sp = serviceProvider();
             String body = "POST".equals(exchange.getRequestMethod()) ? readBody(exchange) : null;
             String url = rawQuery == null || rawQuery.isEmpty() ? path : path + "?" + rawQuery;
-            Object pendingRaw = unseal(cookies(exchange).get("saml_pending"));
+            Object pendingRaw = unseal(cookies(exchange).get(PENDING_COOKIE));
             Map<String, Object> pending = asMap(pendingRaw);
             if (pending == null) pending = Map.of();
-            String clear = cookie("saml_pending", "", acsPath(sp), 0, "None");
+            String clear = cookie(PENDING_COOKIE, "", acsPath(sp), 0, "None");
             try {
                 SamlLogin login = sp.acs(exchange.getRequestMethod(), url, body, pending.get("ids"));
                 long now = System.currentTimeMillis();
@@ -677,7 +681,7 @@ public final class Demo {
                 String sid = b64(random(32));
                 long cap = login.sessionNotOnOrAfter == null ? Long.MAX_VALUE : login.sessionNotOnOrAfter.toEpochMilli();
                 long until = Math.min(now + SESSION_MS, cap);
-                String oldSet = pending.get("set") instanceof String text && !text.isEmpty() ? text : cookies(exchange).get("aset");
+                String oldSet = pending.get("set") instanceof String text && !text.isEmpty() ? text : cookies(exchange).get(SESSION_COOKIE);
                 String attempt = pending.get("attempt") instanceof String text && !text.isEmpty() ? text : null;
                 Joined joined = join(attempt, oldSet, sid, login, until);
                 if (joined == null) {
@@ -701,7 +705,7 @@ public final class Demo {
                     for (String item : order) if (sessions.containsKey(item)) longest = Math.max(longest, sessions.get(item).expires);
                 }
                 int maxAge = (int) Math.max(0, (longest - now) / 1000);
-                redirect(exchange, "/u/" + account + "/", 303, List.of(clear, cookie("aset", setId, "/", maxAge, "Lax")), started);
+                redirect(exchange, "/u/" + account + "/", 303, List.of(clear, cookie(SESSION_COOKIE, setId, "/", maxAge, "Lax")), started);
             } catch (Exception err) {
                 Caught.error(err);
                 String what = err instanceof SamlError saml ? saml.code + ": " + saml.getMessage() : String.valueOf(err.getMessage() == null ? err : err.getMessage());
@@ -719,7 +723,7 @@ public final class Demo {
          * after it, in one critical section, so two sign-ins finishing at once
          * cannot each rebuild from the same old set and drop the other's
          * account. Several sign-ins one browser started at once share one
-         * {@code attempt} (the saml_pending cookie): the first to finish makes
+         * {@code attempt} (the saml2_sp_java_pending cookie): the first to finish makes
          * its session and the rest get null, make none, and leave the browser's
          * set as the first left it.
          */
@@ -1052,7 +1056,7 @@ public final class Demo {
 
         Held accountOf(String header, String account) {
             if (account == null) return null;
-            for (Held item : accountsOfSet(cookiesOf(header).get("aset"))) {
+            for (Held item : accountsOfSet(cookiesOf(header).get(SESSION_COOKIE))) {
                 if (account.equals(item.session.account)) return item;
             }
             return null;
