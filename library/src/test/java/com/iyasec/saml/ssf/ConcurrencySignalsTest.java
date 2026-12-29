@@ -153,13 +153,17 @@ class ConcurrencySignalsTest {
         assertEquals(0, lost.get(), "sessions missing right after add, or already gone at take");
     }
 
+    private static void until(java.util.function.BooleanSupplier done) throws InterruptedException {
+        long deadline = System.nanoTime() + 20_000_000_000L;
+        while (!done.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(10);
+    }
+
     /**
-     * An Error thrown while a poll is handled (here by the application's onEndSessions, the
-     * stand-in for any library a poll runs) fails that poll only: the polling thread backs
-     * off and polls again, and the event is delivered on the next poll.
+     * An Error from the application's onEndSessions is logged and the SET is acknowledged
+     * anyway, so one bad SET does not stall the stream: the next event is delivered.
      */
     @Test
-    void thePollingThreadSurvivesAnError() throws Exception {
+    void anErrorFromOnEndSessionsIsLoggedAndTheSetAcknowledged() throws Exception {
         Transmitter own = Transmitter.start();
         try {
             AtomicInteger calls = new AtomicInteger();
@@ -167,15 +171,53 @@ class ConcurrencySignalsTest {
             SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> {
                 if (calls.getAndIncrement() == 0) throw new AssertionError("an Error injected into the first delivery");
                 ended.addAll(ids);
-            }).pollIntervalMs(5).log(quiet());
+            }).pollIntervalMs(60_000).log(quiet());
+            receiver.start();
+            receiver.stop();
+            receiver.track("bad-1", login("bad"));
+            receiver.track("good-1", login("good"));
+            own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:bad"));
+            receiver.pollOnce();
+            receiver.pollOnce();
+            assertEquals(Map.of(), own.queue, "the SET whose onEndSessions threw was acknowledged");
+            assertEquals(1, calls.get());
+            own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:good"));
+            receiver.pollOnce();
+            assertEquals(List.of("good-1"), ended);
+        } finally {
+            own.server.stop(0);
+        }
+    }
+
+    /**
+     * An Error raised by the poll itself (here by the headers supplier, the stand-in for any
+     * library a poll runs) fails that poll only: the polling thread backs off and polls again,
+     * and the event is delivered on a later poll.
+     */
+    @Test
+    void thePollingThreadSurvivesAnError() throws Exception {
+        Transmitter own = Transmitter.start();
+        try {
+            java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+            AtomicInteger thrown = new AtomicInteger();
+            List<String> ended = new CopyOnWriteArrayList<>();
+            SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> ended.addAll(ids))
+                .headers(() -> {
+                    if (armed.compareAndSet(true, false)) {
+                        thrown.incrementAndGet();
+                        throw new AssertionError("an Error injected into one poll");
+                    }
+                    return Map.of();
+                }).pollIntervalMs(5).log(quiet());
             receiver.start();
             try {
                 receiver.track("survivor-1", login("survivor"));
+                armed.set(true);
                 own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:survivor"));
-                long deadline = System.nanoTime() + 20_000_000_000L;
-                while (ended.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+                until(() -> !ended.isEmpty());
+                assertEquals(1, thrown.get(), "the Error was raised");
                 assertEquals(List.of("survivor-1"), ended);
-                assertTrue(calls.get() >= 2, "the event was delivered again after the Error");
+                assertTrue(receiver.polling());
             } finally {
                 receiver.stop();
             }
@@ -184,22 +226,34 @@ class ConcurrencySignalsTest {
         }
     }
 
-    /** A caller of pollOnce() while a poll fails with an Error gets an error, not false and not a hang. */
+    /**
+     * A VirtualMachineError stops polling: running is false, the stream is reported down, and
+     * the polling loop and every caller of pollOnce() get that same error, not a wrapper.
+     */
     @Test
-    void aPollThatFailsWithAnErrorFailsEveryCallerWaitingOnIt() throws Exception {
+    void aVirtualMachineErrorStopsPollingAndReachesEveryCaller() throws Exception {
         Transmitter own = Transmitter.start();
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
-            java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            OutOfMemoryError injected = new OutOfMemoryError("a VirtualMachineError injected into a delivery");
+            java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
             SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> {
-                entered.countDown();
-                spin(100_000_000L);
-                throw new AssertionError("an Error injected into every delivery");
+                if (armed.get()) {
+                    spin(100_000_000L);
+                    throw injected;
+                }
             }).pollIntervalMs(60_000).log(quiet());
+            // The polling loop.
             receiver.start();
-            receiver.stop();
-            receiver.track("waiter-1", login("waiter"));
-            own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:waiter"));
+            assertTrue(receiver.polling());
+            receiver.track("fatal-1", login("fatal"));
+            armed.set(true);
+            own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:fatal"));
+            OutOfMemoryError loop = org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, receiver::iterateOnce);
+            org.junit.jupiter.api.Assertions.assertSame(injected, loop);
+            org.junit.jupiter.api.Assertions.assertFalse(receiver.polling(), "running is false");
+            assertEquals(com.iyasec.pep.EventStream.DOWN, receiver.reportedStream(), "the stream was reported down");
+            // Callers of pollOnce(), one owning the poll and the rest waiting on it.
             CyclicBarrier barrier = new CyclicBarrier(4);
             List<Future<Boolean>> all = new ArrayList<>();
             for (int t = 0; t < 4; t++) {
@@ -208,13 +262,13 @@ class ConcurrencySignalsTest {
                     return receiver.pollOnce();
                 }));
             }
-            assertTrue(entered.await(20, java.util.concurrent.TimeUnit.SECONDS));
             for (Future<Boolean> future : all) {
                 java.util.concurrent.ExecutionException failed = org.junit.jupiter.api.Assertions.assertThrows(
                     java.util.concurrent.ExecutionException.class, () -> future.get(30, java.util.concurrent.TimeUnit.SECONDS));
-                Throwable cause = failed.getCause();
-                assertTrue(cause instanceof AssertionError || cause instanceof com.iyasec.saml.SamlError, String.valueOf(cause));
+                org.junit.jupiter.api.Assertions.assertSame(injected, failed.getCause());
             }
+            org.junit.jupiter.api.Assertions.assertFalse(receiver.polling());
+            assertEquals(com.iyasec.pep.EventStream.DOWN, receiver.reportedStream());
         } finally {
             pool.shutdownNow();
             own.server.stop(0);

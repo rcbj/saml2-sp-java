@@ -92,6 +92,7 @@ public final class SignalsReceiver {
     private boolean addSubjects = true;
     private volatile String subjectError;
     private volatile EventStream pepStream;
+    private volatile EventStream reported;
     private final List<SubjectCall> subjectCalls = new ArrayList<>();
     private static final int MAX_SUBJECT_CALLS = 1000;
 
@@ -117,7 +118,12 @@ public final class SignalsReceiver {
         this.pollIntervalMs = pollIntervalMs;
         return this;
     }
-    public SignalsReceiver maxEvents(int maxEvents) { this.maxEvents = maxEvents; return this; }
+    /** The most SETs one poll asks for; at least 1. */
+    public SignalsReceiver maxEvents(int maxEvents) {
+        if (maxEvents < 1) throw new SamlError("config", "maxEvents must be at least 1, not " + maxEvents);
+        this.maxEvents = maxEvents;
+        return this;
+    }
     public SignalsReceiver log(Log log) { this.log = log; return this; }
     /** The embedded PEP. Policy events are wired when {@link #start()} runs, and only when it wants them. */
     public SignalsReceiver pep(Pep pep) { this.pep = pep; return this; }
@@ -198,7 +204,26 @@ public final class SignalsReceiver {
             if (scheduler != null) scheduler.shutdown();
             scheduler = null;
         }
-        if (pep != null) setPepStream(EventStream.DOWN);
+        setPepStream(EventStream.DOWN);
+    }
+
+    /** One turn of the polling loop on the caller's thread (for tests in this package). */
+    void iterateOnce() {
+        long chain;
+        synchronized (lifecycle) {
+            chain = generation;
+        }
+        iteration(chain);
+    }
+
+    /** Whether polling is on (for tests in this package). */
+    boolean polling() {
+        return running;
+    }
+
+    /** The stream state last reported (to the PEP, when there is one), for tests in this package. */
+    EventStream reportedStream() {
+        return reported;
     }
 
     public boolean pollOnce() {
@@ -219,6 +244,7 @@ public final class SignalsReceiver {
                 Caught.error(err);
                 Throwable cause = err.getCause() == null ? err : err.getCause();
                 if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error error) throw error;
                 throw new SamlError("ssf", String.valueOf(cause), cause);
             }
         }
@@ -227,8 +253,16 @@ public final class SignalsReceiver {
             reportPepStream(true);
             mine.complete(result);
             return result;
+        } catch (VirtualMachineError err) {
+            // The JVM itself is failing: polling stops (running false, the stream reported down)
+            // before anything else, then every caller gets this same error.
+            stop();
+            mine.completeExceptionally(err);
+            Caught.error(err);
+            log.error("ssf: poll-loop-fatal: polling stopped: " + err);
+            throw err;
         } catch (Throwable err) {
-            // Anything at all, an Error or a checked exception thrown where none is declared
+            // Anything else, an Error or a checked exception thrown where none is declared
             // included: a caller waiting on this poll gets an error, never a hang or false.
             Caught.error(err);
             mine.completeExceptionally(err);
@@ -258,10 +292,10 @@ public final class SignalsReceiver {
         try {
             if (pollOnce()) delay = 0;
         } catch (VirtualMachineError err) {
-            // The JVM itself is failing: stop polling, report the stream down, and let it go.
-            Caught.error(err);
-            log.error("ssf: poll-loop-fatal: polling stopped: " + err);
+            // The JVM itself is failing: stop polling (running false, the stream reported down)
+            // first, then log, then let it go. pollOnce() has already stopped; stop() is idempotent.
             stop();
+            Caught.error(err);
             throw err;
         } catch (Throwable err) {
             // Anything else, an Error from a handler or a library included, is one failed poll:
@@ -299,10 +333,11 @@ public final class SignalsReceiver {
         Reply reply;
         try {
             reply = call("POST", url, body);
-        } catch (RuntimeException err) {
-            Caught.error(err);
+        } catch (Throwable err) {
+            // Whatever failed, the acknowledgements and errors not yet sent are sent next time.
             ack.addAll(0, pendingAck);
             errs.putAll(pendingErrs);
+            Caught.error(err);
             throw err;
         }
         if (reply.status != 200) {
@@ -318,7 +353,9 @@ public final class SignalsReceiver {
                 try {
                     handle(jti, String.valueOf(entry.getValue()));
                     ack.add(jti);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.warn(err);
                     log.warn("ssf: SET " + jti + " refused: " + err);
                     String kind = err instanceof SamlError saml && "signature".equals(saml.code) ? "invalid_key" : "invalid_request";
@@ -377,7 +414,11 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.end(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // Any other failure of the application's code is logged and the SET is still
+                    // acknowledged: one bad SET must not stall the stream.
                     Caught.error(err);
                     log.error("ssf: onEndSessions threw for " + eventType + " (SET " + jti + " is still acknowledged): " + err);
                     event.ended = false;
@@ -390,7 +431,9 @@ public final class SignalsReceiver {
             for (Handler handler : both) {
                 try {
                     handler.on(event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
                     Caught.error(err);
                     log.error("ssf: a handler for " + eventType + " threw (SET " + jti + " is still acknowledged): " + err);
                 }
@@ -553,6 +596,8 @@ public final class SignalsReceiver {
     }
 
     private void setPepStream(EventStream state) {
+        reported = state;
+        if (pep == null) return;
         try {
             pep.setEventStream(state);
         } catch (Exception err) {

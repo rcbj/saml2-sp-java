@@ -88,6 +88,8 @@ public final class Backchannel {
         } catch (SamlError err) {
             throw err;
         } catch (Exception err) {
+            // An interrupted send keeps the thread's interrupt status for its caller.
+            if (err instanceof InterruptedException) Thread.currentThread().interrupt();
             Caught.error(err);
             String message = String.valueOf(err.getMessage()).toLowerCase();
             if (message.contains("timed out") || message.contains("timeout")) {
