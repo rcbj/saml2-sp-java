@@ -109,6 +109,68 @@ class SsfTest {
         assertEquals("s1", again.stream().get("stream_id"));
     }
 
+    /**
+     * Each revoking event removes exactly the sessions it names, through the
+     * store: the receiver's index and a second index over the same store
+     * (another process) agree after every event.
+     */
+    @Test
+    void eachRevokingEventRemovesExactlyItsSessionsThroughTheSharedStore() {
+        CacheStore shared = new MemoryCacheStore();
+        byte[] seal = new byte[32];
+        byte[] slots = new byte[32];
+        new java.security.SecureRandom().nextBytes(seal);
+        new java.security.SecureRandom().nextBytes(slots);
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", seal), "k1", slots);
+        MemorySessionIndex other = new MemorySessionIndex(shared, keys);
+        MemorySessionIndex mine = new MemorySessionIndex(shared, keys);
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> ended.add(new ArrayList<>(ids)))
+            .sessionIndex(mine).pollIntervalMs(60_000).log(quiet());
+        receiver.start();
+        receiver.stop();
+        assertTrue(receiver.eventsRequested().contains(Events.EVENT.get("identifier_changed")));
+        Map<String, String> who = new LinkedHashMap<>();
+        who.put("T-a1", "tc-alice");
+        who.put("T-a2", "tc-alice");
+        who.put("T-b1", "tc-bob");
+        who.put("T-c1", "tc-carol");
+        who.put("T-d1", "tc-dave");
+        who.put("T-e1", "tc-erin");
+        who.put("T-f1", "tc-frank");
+        who.forEach((id, person) -> other.add(MemorySessionIndex.trackedFrom(id, login(person, "IDP-" + id), null, null)));
+        java.util.function.Consumer<List<String>> still = expected -> {
+            for (String id : who.keySet()) {
+                assertEquals(expected.contains(id), other.contains(id), id + " in the other process");
+                assertEquals(expected.contains(id), mine.contains(id), id + " in the receiver's");
+            }
+        };
+        put(Events.EVENT.get("session_revoked"), complex(stub.url, "tc-alice", "IDP-T-a1"), null);
+        receiver.pollOnce();
+        still.accept(List.of("T-a2", "T-b1", "T-c1", "T-d1", "T-e1", "T-f1"));
+        put(Events.EVENT.get("credential_change"), complex(stub.url, "tc-bob", null), Map.of("credential_type", "password", "change_type", "update"));
+        put(Events.EVENT.get("token_claims_change"), complex(stub.url, "tc-bob", null), Map.of("claims", Map.of("role", "x")));
+        receiver.pollOnce();
+        still.accept(List.of("T-a2", "T-b1", "T-c1", "T-d1", "T-e1", "T-f1"));
+        put(Events.EVENT.get("account_disabled"), Map.of("format", "iss_sub", "iss", stub.url, "sub", "urn:uuid:tc-carol"), null);
+        receiver.pollOnce();
+        still.accept(List.of("T-a2", "T-b1", "T-d1", "T-e1", "T-f1"));
+        put(Events.EVENT.get("identifier_changed"), Map.of("format", "email", "email", "TC-DAVE@example.com"), Map.of("new-value", "d@example.com"));
+        receiver.pollOnce();
+        still.accept(List.of("T-a2", "T-b1", "T-e1", "T-f1"));
+        put(Events.EVENT.get("account_purged"), Map.of("format", "iss_sub", "iss", stub.url, "sub", "urn:uuid:tc-erin"), null);
+        receiver.pollOnce();
+        still.accept(List.of("T-a2", "T-b1", "T-f1"));
+        put(Events.EVENT.get("sessions_revoked"), Map.of("format", "iss_sub", "iss", stub.url, "sub", "urn:uuid:tc-alice"), null);
+        receiver.pollOnce();
+        still.accept(List.of("T-b1", "T-f1"));
+        put(Events.EVENT.get("credential_compromise"), Map.of("format", "iss_sub", "iss", stub.url, "sub", "urn:uuid:tc-frank"), null);
+        receiver.pollOnce();
+        still.accept(List.of("T-b1"));
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("T-a1"), List.of("T-c1"), List.of("T-d1"), List.of("T-e1"), List.of("T-a2"), List.of("T-f1")), ended);
+    }
+
     @Test
     void refusesAForgedMisaddressedOrForeignSet() {
         List<List<String>> ended = new ArrayList<>();

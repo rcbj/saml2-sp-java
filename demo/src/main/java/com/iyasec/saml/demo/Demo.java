@@ -835,6 +835,7 @@ public final class Demo {
             synchronized (state) {
                 if (provider == null) {
                     provider = ServiceProvider.fromFile(options.config.toString(), portOverrides(), null);
+                    tracked.lifetimes(provider.config);
                     startReceiver(provider);
                 }
                 return provider;

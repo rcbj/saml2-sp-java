@@ -1,0 +1,166 @@
+---
+title: Replay cache and session index security
+---
+
+# Replay cache and session index security
+
+The service provider keeps two kinds of state between requests: the **replay
+cache** (`MemoryReplayCache`), which remembers every accepted assertion until
+it expires so that none is accepted twice, and the **session index**
+(`ssf.MemorySessionIndex`), which maps the application's local session ids to
+the person, the address and the identity provider's `SessionIndex` so that a
+Shared Signals event can end the right sessions. Both now keep their entries in
+a `CacheStore` and protect them as described below. The library keeps no other
+session or login state: pending `AuthnRequest` IDs and the application's own
+sessions belong to the application.
+
+Everything here works with no external service, account, key store or extra
+configuration key. A fresh install behaves as before, with the protections
+marked **on** below.
+
+## What is on by default
+
+| Protection | Default | Option |
+|---|---|---|
+| Session index entries sealed with AES-256-GCM | **on**: a random 32-byte key made when the index is built, held only in its memory, never exported or printed | `new MemorySessionIndex(store, keyProvider)` for a shared store |
+| Hashed slot keys | **on**: every key is `base64url(HMAC-SHA-256(indexKey, length-prefixed namespace and id))`; plain SHA-256 when an application store has no key provider | the provider's `indexKey()` |
+| Session lifetimes checked at read | **on**: idle 24 hours, absolute 30 days | `tokenCache.idleTimeoutSec` (86400), `tokenCache.absoluteLifetimeSec` (2592000); `0` turns that one off |
+| Atomic compare-and-set in the built-in store | **on** (`MemoryCacheStore`, on `ConcurrentHashMap`) | your `CacheStore.compareAndSet` |
+| Removal on Shared Signals events | **on when you configured and started a `SignalsReceiver`**; no receiver, nothing changes | `SignalsReceiver.endOn(...)` |
+| Redaction in `toString` and log lines | **on** | none |
+| Wiping key and plaintext bytes after use | **on** where Java allows (see below) | none |
+| A key provider for a shared or persistent store | **off**: an application store without one holds plaintext entries and logs one warning | `CacheKeyProvider.of(keys, currentKid, indexKey)` or your own `CacheKeyProvider` |
+| Process hardening (no core dumps) | **off**: an operator's choice | see *Wiping and dumps* |
+
+## The envelope
+
+A sealed entry is the JSON `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: a fresh
+12-byte random nonce per write and the AES-GCM ciphertext with its 128-bit
+tag, both base64url. The additional authenticated data is each of
+`iya-token-cache/v1`, the namespace, the slot and the `kid`, as a four-byte
+big-endian length and the UTF-8 bytes, so an entry copied into another slot or
+another store does not open. The cipher is the JDK's `AES/GCM/NoPadding`.
+
+An entry that does not open (a changed byte, a key the provider no longer has,
+a plaintext entry under a configured key) is **deleted and treated as absent**:
+the session is not found, and the person signs in again. It is never an error
+the application has to handle.
+
+## Namespaces
+
+| Namespace | Slot of | Holds | Sealed |
+|---|---|---|---|
+| `saml-replay` | the identity provider's entityID, a space and the assertion ID | the time until which it must be remembered (epoch ms) | no: it holds only an expiry |
+| `saml-session` | the local session id | the local id, person, address, identity-provider `SessionIndex`, `expiresAt`, `createdAt`, `lastUsedAt` | yes |
+| `saml-session-person`, `saml-session-email`, `saml-session-idp` | the person, the lower-cased address, the `SessionIndex` | the list of session slots | yes |
+
+## Key providers
+
+`CacheKeyProvider` has `current()` (the kid and key new entries are sealed
+with), `byId(kid)` (the key an envelope names) and `indexKey()` (the HMAC key
+for slots, which must not change when the sealing key rotates).
+
+- `CacheKeyProvider.random()` is what the built-in `MemoryCacheStore` gets: one
+  random sealing key and one random index key per index or cache.
+- `CacheKeyProvider.of(Map<String, byte[]> keys, String currentKid, byte[] indexKey)`
+  takes 32-byte keys the application holds, for a store several processes
+  share. To rotate, add the new key, make it current, and keep the old one
+  until the entries it sealed have expired.
+- Your own implementation can ask a KMS. No KMS SDK is a dependency of this
+  library.
+
+```java
+CacheKeyProvider keys = CacheKeyProvider.of(Map.of("2026-12", sealKey), "2026-12", indexKey);
+MemoryReplayCache replay = new MemoryReplayCache(redisStore, keys);
+ServiceProvider sp = ServiceProvider.fromFile("saml.json", Map.of(), replay);
+MemorySessionIndex sessions = new MemorySessionIndex(redisStore, keys).lifetimes(sp.config);
+SignalsReceiver receiver = new SignalsReceiver(transmitter, this::end).sessionIndex(sessions);
+```
+
+## Your own store
+
+`CacheStore` is `get`, `put`, `remove` and `slots` by namespace and slot,
+plus `size` and `compareAndSet(namespace, slot, expected, next)` (`expected`
+null means absent, `next` null removes). The default `compareAndSet` is a
+synchronized get, compare and put on the store object: atomic within one
+process, **not across processes**. A store several processes share should
+override it with its own conditional write (Redis `WATCH`/`MULTI` or a Lua
+script, an SQL `UPDATE … WHERE value = ?`), or two processes may both accept
+one assertion.
+
+Without a key provider an application store holds the session index in
+plaintext JSON, with SHA-256 slots, and the index logs one `WARNING` through
+`System.Logger` naming the constructor to use. The replay cache logs nothing
+in that case: it holds only expiry times.
+
+## Lifetimes
+
+A session index entry ends when any of these is true, checked when it is read
+(no timer runs):
+
+- its own `expiresAt` (the application's, or the assertion's
+  `SessionNotOnOrAfter`) has passed;
+- `absoluteLifetimeSec` has passed since it was added;
+- `idleTimeoutSec` has passed since it was last used (`contains`, which
+  `ServiceProvider.decideSession` calls). The last use is written back at most
+  once a minute, by compare-and-set.
+
+An ended entry is deleted and reported as absent. Set the lifetimes with a
+`tokenCache` block in `saml.json` and `index.lifetimes(sp.config)`, or with
+`idleTimeoutSec(long)` and `absoluteLifetimeSec(long)`:
+
+```json
+{ "tokenCache": { "idleTimeoutSec": 3600, "absoluteLifetimeSec": 43200 } }
+```
+
+The replay cache's entries keep the assertion's own lifetime (its
+`NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion
+earlier would let it be replayed. The size bounds (10,000 assertions, 100,000
+sessions) are still checked at insert.
+
+## Shared Signals
+
+With a receiver configured and started, these events end the sessions they
+name, through the store, so every process sharing it sees the removal; the
+receiver also calls your `EndSessions` callback and queues Remove Subject as
+before:
+
+- CAEP `session-revoked`: the session whose identity-provider `SessionIndex`
+  the event names, or every session of the person when it names none;
+- RISC `sessions-revoked`, `account-disabled`, `account-purged`,
+  `credential-compromise` and `identifier-changed`.
+
+`identifier-changed` is now requested and ending by default.
+CAEP `credential-change` and `token-claims-change` are delivered with the
+sessions they name in `SignalEvent.sessions` but do not end them by default: a
+SAML session has no token to refresh, so removing it would sign the person
+out. Add them with `endOn(...)` to sign out on them.
+
+## Redaction
+
+No `toString()` prints a key, a private key, an assertion, a response body,
+a RelayState, a NameID, a `SessionIndex`, a local session id, a person or an
+address: `CacheKeyProvider`, `CacheKey`, `MemoryReplayCache`,
+`MemorySessionIndex` and its `Tracked`, `MemoryCacheStore`, `SamlLogin`,
+`Keys.KeyPair`, `Keys.Generated`, `Backchannel.Answer`,
+`ResponseValidator.Received`, `Artifact.Resolved` and `ssf.Jws.Verified`
+print `<redacted>` for those fields. An entry that does not open is not
+logged.
+
+## Wiping and dumps
+
+Key bytes passed to `CacheKeyProvider.of` are copied, and the random keys'
+bytes are zeroed once the key objects exist; plaintext bytes are zeroed with
+`Arrays.fill` after sealing and opening. Java cannot wipe a `String`, and the
+JDK's `SecretKeySpec` keeps its own copy, so the identifiers and the key
+material remain on the heap until collected. A process that must not leave
+them in a core file should be run without one, which is the operator's
+choice rather than the library's: `ulimit -c 0` before starting the JVM and
+`-XX:-CreateCoredumpOnCrash` (no `hs_err` core on a crash).
+
+## Upgrading
+
+Slots are now keyed hashes, so an index or replay cache over a persistent
+store written by an earlier version finds none of its old entries: sessions
+tracked there sign in once more. The built-in in-memory store is empty at
+every start, so nothing changes for it.

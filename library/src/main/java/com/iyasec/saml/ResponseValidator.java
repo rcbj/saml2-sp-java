@@ -18,7 +18,14 @@ public final class ResponseValidator {
     private static final Pattern DATETIME = Pattern.compile("^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?Z$");
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
 
-    public record Received(String xml, Element response, String binding, String relayState, boolean authenticatedByBinding) {}
+    /** A received Response. {@link #toString()} prints neither the XML nor the RelayState. */
+    public record Received(String xml, Element response, String binding, String relayState, boolean authenticatedByBinding) {
+        @Override
+        public String toString() {
+            return "Received[xml=<redacted>, response=<redacted>, binding=" + binding + ", relayState=<redacted>, authenticatedByBinding="
+                + authenticatedByBinding + "]";
+        }
+    }
 
     public record Context(String entityId, String acsUrl, String idpEntityId, List<X509Certificate> idpCertificates,
                           XmlEncryption.DecryptionKey decryptionKey, int clockSkewMs, boolean wantAssertionsSigned, boolean wantAssertionsEncrypted,

@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+package com.iyasec.saml;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.iyasec.saml.ssf.Jws;
+import com.iyasec.saml.ssf.MemorySessionIndex;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+
+/** The replay cache's and the session index's store: sealing, slots, lifetimes, atomicity, redaction (docs/token-cache.md). */
+class TokenCacheTest {
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static byte[] key() {
+        byte[] out = new byte[32];
+        RANDOM.nextBytes(out);
+        return out;
+    }
+
+    private static CacheKeyProvider provider() {
+        return CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+    }
+
+    /** Everything a store holds, keys and values, as one string. */
+    private static String dump(CacheStore store, String... namespaces) {
+        StringBuilder out = new StringBuilder();
+        for (String namespace : namespaces) {
+            for (String slot : store.slots(namespace)) out.append(slot).append('=').append(store.get(namespace, slot)).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static final String[] SESSION_SPACES = {"saml-session", "saml-session-person", "saml-session-email", "saml-session-idp"};
+
+    @Test
+    void anEnvelopeOpensOnlyInItsOwnSlotUnderItsOwnKey() {
+        CacheKeyProvider keys = provider();
+        byte[] plain = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
+        String sealed = CacheSeal.seal(keys, "ns", "slot-1", plain);
+        assertArrayEquals(plain, CacheSeal.open(keys, "ns", "slot-1", sealed));
+        assertNotEquals(sealed, CacheSeal.seal(keys, "ns", "slot-1", plain), "a fresh nonce per write");
+        assertNull(CacheSeal.open(keys, "ns", "slot-2", sealed), "another slot");
+        assertNull(CacheSeal.open(keys, "other", "slot-1", sealed), "another namespace");
+        assertNull(CacheSeal.open(provider(), "ns", "slot-1", sealed), "another key");
+        assertNull(CacheSeal.open(keys, "ns", "slot-1", "{\"a\":1}"), "a plaintext entry");
+        Map<String, Object> parsed = new LinkedHashMap<>(cast(Json.parse(sealed)));
+        assertEquals(java.util.Set.of("v", "kid", "nonce", "ct"), parsed.keySet());
+        String ct = (String) parsed.get("ct");
+        parsed.put("ct", (ct.charAt(0) == 'A' ? "B" : "A") + ct.substring(1));
+        assertNull(CacheSeal.open(keys, "ns", "slot-1", Json.stringify(parsed)), "a changed byte");
+    }
+
+    @Test
+    void aSlotIsAKeyedHashAndNeverTheIdentifier() {
+        CacheKeyProvider keys = provider();
+        String keyed = CacheSeal.slot(keys, "saml-session", "L-1");
+        assertEquals(keyed, CacheSeal.slot(keys, "saml-session", "L-1"));
+        assertNotEquals(keyed, CacheSeal.slot(provider(), "saml-session", "L-1"));
+        assertNotEquals(keyed, CacheSeal.slot(keys, "saml-session-person", "L-1"));
+        assertNotEquals(keyed, CacheSeal.slot(null, "saml-session", "L-1"));
+        assertEquals(43, keyed.length());
+        assertFalse(keyed.contains("L-1"));
+    }
+
+    @Test
+    void theSessionIndexStoresNoIdentifierInTheClear() {
+        CacheStore store = new MemoryCacheStore();
+        MemorySessionIndex index = new MemorySessionIndex(store, provider());
+        index.add(new MemorySessionIndex.Tracked("local-session-42", "urn:uuid:person-7", "Someone@Example.com", "IDP-SESSION-9",
+            Instant.now().plusSeconds(600)));
+        String all = dump(store, SESSION_SPACES);
+        for (String secret : List.of("local-session-42", "person-7", "someone@example.com", "IDP-SESSION-9")) {
+            assertFalse(all.toLowerCase().contains(secret.toLowerCase()), secret + " is in the store");
+        }
+        assertEquals(List.of("local-session-42"), index.byPerson("urn:uuid:person-7"));
+        assertEquals(List.of("local-session-42"), index.byEmail("SOMEONE@example.com"));
+        assertEquals(List.of("local-session-42"), index.byIdpSession("IDP-SESSION-9"));
+        assertTrue(index.contains("local-session-42"));
+    }
+
+    @Test
+    void theDefaultIndexIsSealedAndAnApplicationStoreWithoutAKeyStillWorks() {
+        MemorySessionIndex sealed = new MemorySessionIndex();
+        sealed.add(new MemorySessionIndex.Tracked("L", "p", null, null, null));
+        assertTrue(sealed.contains("L"));
+        assertTrue(sealed.toString().contains("sealed=true"));
+        CacheStore plain = new CacheStore() {
+            final Map<String, String> map = new ConcurrentHashMap<>();
+            public String get(String namespace, String slot) { return map.get(namespace + "/" + slot); }
+            public void put(String namespace, String slot, String value) { map.put(namespace + "/" + slot, value); }
+            public void remove(String namespace, String slot) { map.remove(namespace + "/" + slot); }
+            public List<String> slots(String namespace) {
+                List<String> out = new ArrayList<>();
+                for (String key : map.keySet()) if (key.startsWith(namespace + "/")) out.add(key.substring(namespace.length() + 1));
+                return out;
+            }
+        };
+        MemorySessionIndex index = new MemorySessionIndex(plain, null);
+        index.add(new MemorySessionIndex.Tracked("L-plain", "p-plain", null, "I-plain", null));
+        assertTrue(index.contains("L-plain"));
+        assertEquals(List.of("L-plain"), index.byPerson("p-plain"));
+        assertEquals("L-plain", index.take("L-plain").localId());
+        assertFalse(index.contains("L-plain"));
+        assertEquals(List.of(), index.byIdpSession("I-plain"));
+    }
+
+    @Test
+    void anEntryThatDoesNotOpenIsDeletedAndAbsent() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys);
+        index.add(new MemorySessionIndex.Tracked("L-x", "p-x", null, null, null));
+        String slot = CacheSeal.slot(keys, "saml-session", "L-x");
+        store.put("saml-session", slot, "{\"localId\":\"L-x\",\"createdAt\":1,\"lastUsedAt\":1}");
+        assertFalse(index.contains("L-x"));
+        assertNull(store.get("saml-session", slot));
+        assertEquals(List.of(), index.byPerson("p-x"));
+        MemorySessionIndex rotated = new MemorySessionIndex(store, provider());
+        index.add(new MemorySessionIndex.Tracked("L-y", "p-y", null, null, null));
+        assertFalse(rotated.contains("L-y"), "a provider without the key does not read the entry");
+    }
+
+    @Test
+    void lifetimesAreCheckedAtReadAndZeroTurnsOneOff() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys);
+        long now = System.currentTimeMillis();
+        long day = 86_400_000L;
+        write(store, keys, "L-old", now - 31 * day, now);
+        write(store, keys, "L-idle", now - 2 * day, now - day - 60_000);
+        write(store, keys, "L-fresh", now - 2 * day, now - 120_000);
+        assertFalse(index.contains("L-old"), "past the absolute lifetime");
+        assertNull(store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-old")), "deleted at read");
+        assertFalse(index.contains("L-idle"), "past the idle timeout");
+        assertTrue(index.contains("L-fresh"));
+        Map<String, Object> touched = cast(Json.parse(new String(CacheSeal.open(keys, "saml-session",
+            CacheSeal.slot(keys, "saml-session", "L-fresh"), store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-fresh"))),
+            StandardCharsets.UTF_8)));
+        assertTrue(((Number) touched.get("lastUsedAt")).longValue() >= now, "the use was written back");
+        MemorySessionIndex off = new MemorySessionIndex(store, keys).idleTimeoutSec(0).absoluteLifetimeSec(0);
+        write(store, keys, "L-old2", now - 365 * day, now - 300 * day);
+        assertTrue(off.contains("L-old2"));
+        Map<String, Object> block = new LinkedHashMap<>();
+        block.put("tokenCache", Map.of("idleTimeoutSec", 0, "absoluteLifetimeSec", 60));
+        assertEquals(new Config.TokenCache(0, 60), Config.TokenCache.from(block.get("tokenCache")));
+        assertEquals(Config.TokenCache.DEFAULTS, Config.TokenCache.from(null));
+        assertEquals(new Config.TokenCache(86_400, 2_592_000), Config.TokenCache.DEFAULTS);
+        assertThrows(SamlError.class, () -> Config.TokenCache.from(Map.of("idleTimeoutSec", -1)));
+        assertThrows(SamlError.class, () -> Config.TokenCache.from(Map.of("absoluteLifetimeSec", "1")));
+        assertThrows(SamlError.class, () -> Config.TokenCache.from(List.of()));
+    }
+
+    private static void write(CacheStore store, CacheKeyProvider keys, String id, long created, long used) {
+        String slot = CacheSeal.slot(keys, "saml-session", id);
+        String json = "{\"localId\":\"" + id + "\",\"createdAt\":" + created + ",\"lastUsedAt\":" + used + "}";
+        store.put("saml-session", slot, CacheSeal.seal(keys, "saml-session", slot, json.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    void twoIndexesOverOneStoreSeeOneAnother() throws Exception {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex first = new MemorySessionIndex(store, keys);
+        MemorySessionIndex second = new MemorySessionIndex(store, keys);
+        int threads = 8;
+        int rounds = 200;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        AtomicInteger wrong = new AtomicInteger();
+        List<Future<?>> all = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            int me = t;
+            all.add(pool.submit(() -> {
+                barrier.await();
+                MemorySessionIndex writer = me % 2 == 0 ? first : second;
+                MemorySessionIndex reader = me % 2 == 0 ? second : first;
+                for (int r = 0; r < rounds; r++) {
+                    String id = "S" + me + "-" + r;
+                    writer.add(new MemorySessionIndex.Tracked(id, "shared-person", null, "I" + id, null));
+                    if (!reader.contains(id) || !reader.byIdpSession("I" + id).equals(List.of(id))
+                            || !reader.byPerson("shared-person").contains(id)) {
+                        wrong.incrementAndGet();
+                    }
+                    if (r % 2 == 0 && reader.take(id) == null) wrong.incrementAndGet();
+                }
+                return null;
+            }));
+        }
+        for (Future<?> future : all) future.get();
+        pool.shutdownNow();
+        assertEquals(0, wrong.get());
+        assertEquals(threads * rounds / 2, first.byPerson("shared-person").size());
+        assertEquals(threads * rounds / 2, store.size("saml-session"));
+    }
+
+    @Test
+    void aReplayIsRefusedOnceAcrossTwoCachesOverOneStore() throws Exception {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemoryReplayCache first = new MemoryReplayCache(store, keys);
+        MemoryReplayCache second = new MemoryReplayCache(store, keys);
+        int threads = 12;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        for (int round = 0; round < 50; round++) {
+            String id = "https://idp.example _assertion-" + round;
+            CyclicBarrier barrier = new CyclicBarrier(threads);
+            AtomicInteger accepted = new AtomicInteger();
+            List<Future<?>> all = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                MemoryReplayCache cache = t % 2 == 0 ? first : second;
+                all.add(pool.submit(() -> {
+                    barrier.await();
+                    if (!cache.checkAndRecord(id, Instant.now().plusSeconds(300))) accepted.incrementAndGet();
+                    return null;
+                }));
+            }
+            for (Future<?> future : all) future.get();
+            assertEquals(1, accepted.get(), "round " + round);
+        }
+        pool.shutdownNow();
+        assertFalse(dump(store, "saml-replay").contains("_assertion-"), "slots are hashed");
+        MemoryReplayCache small = new MemoryReplayCache(2);
+        assertFalse(small.checkAndRecord("a", Instant.now().minusSeconds(1)));
+        assertFalse(small.checkAndRecord("a", Instant.now().plusSeconds(60)), "an expired record is replaced");
+        assertTrue(small.checkAndRecord("a", Instant.now().plusSeconds(60)));
+        assertFalse(small.checkAndRecord("b", Instant.now().plusSeconds(60)));
+        assertThrows(IllegalStateException.class, () -> small.checkAndRecord("c", Instant.now().plusSeconds(60)));
+    }
+
+    @Test
+    void theIndexEvictsTheOldestAtItsBound() throws InterruptedException {
+        MemorySessionIndex index = new MemorySessionIndex(3);
+        for (String id : List.of("A", "B", "C", "D")) {
+            index.add(new MemorySessionIndex.Tracked(id, "p", null, null, null));
+            Thread.sleep(3);
+        }
+        assertFalse(index.contains("A"));
+        assertTrue(index.contains("B") && index.contains("C") && index.contains("D"));
+        assertEquals(3, index.byPerson("p").size());
+    }
+
+    @Test
+    void nothingPrintsAKeyAnAssertionOrSessionData() {
+        CacheKeyProvider keys = provider();
+        String text = keys + " " + keys.current() + " " + new MemoryReplayCache() + " " + new MemorySessionIndex() + " " + new MemoryCacheStore();
+        assertTrue(text.contains("<redacted>"));
+        assertFalse(text.contains("SecretKeySpec") || text.contains("javax.crypto"), text);
+        MemorySessionIndex.Tracked tracked = new MemorySessionIndex.Tracked("local-1", "person-1", "mail-1@x", "idp-1", null);
+        for (String secret : List.of("local-1", "person-1", "mail-1", "idp-1")) assertFalse(tracked.toString().contains(secret), secret);
+        SamlLogin login = new SamlLogin();
+        login.nameId = "nameid-secret";
+        login.sessionIndex = "session-secret";
+        login.relayState = "relay-secret";
+        login.attributes.put("mail", List.of("attr-secret"));
+        assertFalse(login.toString().matches("(?s).*(nameid|session|relay|attr)-secret.*"), login.toString());
+        Keys.KeyPair pair = Keys.createSelfSigned("unit", 1, 2048);
+        assertFalse(pair.toString().contains("PRIVATE KEY"), pair.toString());
+        assertFalse(pair.toString().contains(pair.privateKey().getClass().getSimpleName() + "@"), pair.toString());
+        Keys.Generated generated = new Keys.Generated("-----BEGIN PRIVATE KEY-----x", new byte[] {1});
+        assertFalse(generated.toString().contains("PRIVATE KEY"));
+        assertFalse(new Backchannel.Answer(200, "text/xml", "<Assertion>secret</Assertion>").toString().contains("secret"));
+        assertFalse(new ResponseValidator.Received("<Assertion>secret</Assertion>", null, "post", "relay-secret", false).toString().contains("secret"));
+        assertFalse(new Artifact.Resolved("<Assertion>secret</Assertion>", null).toString().contains("secret"));
+        assertFalse(new Jws.Verified(Map.of("alg", "RS256"), Map.of("sub_id", "secret")).toString().contains("secret"));
+        Config.Resolved config = Config.resolveConfig(base(pair), null);
+        assertFalse(config.toString().contains("PRIVATE KEY"));
+        assertFalse(String.valueOf(config.signingKey).contains("PRIVATE KEY"));
+        assertFalse(String.valueOf(config.decryptionKey).contains("PRIVATE KEY"));
+    }
+
+    private static Map<String, Object> base(Keys.KeyPair pair) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("entityId", "https://sp.example");
+        out.put("acsUrl", "https://sp.example/acs");
+        out.put("privateKey", pair.privateKeyPem());
+        out.put("certificate", pair.certificatePem());
+        out.put("idpMetadata", "<md:EntityDescriptor/>");
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> cast(Object value) {
+        return (Map<String, Object>) value;
+    }
+}

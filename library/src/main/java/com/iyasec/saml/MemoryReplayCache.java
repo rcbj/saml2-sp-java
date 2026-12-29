@@ -3,36 +3,102 @@
 package com.iyasec.saml;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.Map;
 
-/** Remembers which assertions have been accepted, so none is accepted twice. */
+/**
+ * Remembers which assertions have been accepted, so none is accepted twice.
+ *
+ * <p>Each accepted assertion is one slot ({@link CacheSeal#slot}) of the
+ * identity provider's entityID and the assertion ID, never the ID itself,
+ * holding only the time until which it must be remembered (its
+ * NotOnOrAfter plus the clock skew). That expiry is the entry's whole
+ * lifetime: the idle and absolute lifetimes of the session index do not
+ * apply, because forgetting an assertion before it expires would let it be
+ * replayed. Recording is one {@link CacheStore#compareAndSet}, so of two
+ * callers presenting the same assertion at once exactly one is accepted,
+ * in this process or, over a shared store that implements it atomically,
+ * in several. See docs/token-cache.md.
+ */
 public final class MemoryReplayCache {
-    private final Map<String, Long> entries = new LinkedHashMap<>();
-    private final int max;
-    private final Object lock = new Object();
+    static final String NAMESPACE = "saml-replay";
 
+    private final CacheStore store;
+    private final CacheKeyProvider keys;
+    private final int max;
+
+    /** An in-memory cache of at most 10,000 live assertions, keyed under a random per-process key. */
     public MemoryReplayCache() { this(10_000); }
 
-    public MemoryReplayCache(int max) { this.max = max; }
+    /**
+     * An in-memory cache of at most {@code max} live assertions.
+     *
+     * @param max the bound checked at insert
+     */
+    public MemoryReplayCache(int max) { this(new MemoryCacheStore(), CacheKeyProvider.random(), max); }
 
-    /** @return true when this assertion was already accepted and is still live */
+    /**
+     * A cache over the application's store, for several processes that
+     * must refuse each other's replays.
+     *
+     * @param store the shared store
+     * @param keys the provider whose index key makes the slots (the same
+     *             in every process), or null for plain SHA-256 slots
+     */
+    public MemoryReplayCache(CacheStore store, CacheKeyProvider keys) { this(store, keys, 10_000); }
+
+    /**
+     * @param store the store
+     * @param keys the slot key provider, or null for plain SHA-256 slots
+     * @param max the bound checked at insert
+     */
+    public MemoryReplayCache(CacheStore store, CacheKeyProvider keys, int max) {
+        if (store == null) throw new SamlError("config", "the replay cache needs a store");
+        this.store = store;
+        this.keys = keys == null && store instanceof MemoryCacheStore ? CacheKeyProvider.random() : keys;
+        this.max = max;
+    }
+
+    /**
+     * @param assertionId the identity provider's entityID, a space and the assertion's ID
+     * @param expiresAt until when the assertion must be remembered
+     * @return true when this assertion was already accepted and is still live
+     */
     public boolean checkAndRecord(String assertionId, Instant expiresAt) {
-        long now = Instant.now().toEpochMilli();
-        synchronized (lock) {
-            Long until = entries.get(assertionId);
-            if (until != null && until > now) return true;
-            if (entries.size() >= max) {
-                var expired = new ArrayList<String>();
-                entries.forEach((key, value) -> { if (value <= now) expired.add(key); });
-                expired.forEach(entries::remove);
-                if (entries.size() >= max) {
+        String slot = CacheSeal.slot(keys, NAMESPACE, assertionId);
+        String value = Long.toString(expiresAt.toEpochMilli());
+        while (true) {
+            long now = Instant.now().toEpochMilli();
+            String held = store.get(NAMESPACE, slot);
+            if (held != null && until(held) > now) return true;
+            if (held == null && store.size(NAMESPACE) >= max) {
+                sweep(now);
+                if (store.size(NAMESPACE) >= max) {
                     throw new IllegalStateException("the replay cache holds " + max + " live assertions and cannot record another");
                 }
             }
-            entries.put(assertionId, expiresAt.toEpochMilli());
-            return false;
+            if (store.compareAndSet(NAMESPACE, slot, held, value)) return false;
         }
+    }
+
+    private void sweep(long now) {
+        for (String slot : store.slots(NAMESPACE)) {
+            String held = store.get(NAMESPACE, slot);
+            if (held != null && until(held) <= now) store.compareAndSet(NAMESPACE, slot, held, null);
+        }
+    }
+
+    private static long until(String held) {
+        try {
+            return Long.parseLong(held);
+        } catch (NumberFormatException err) {
+            // Not a value this cache wrote: treat it as expired, so the
+            // compare-and-set that follows replaces it.
+            Caught.warn(err);
+            return Long.MIN_VALUE;
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "MemoryReplayCache[max=" + max + ", entries=" + store.size(NAMESPACE) + ", keys=<redacted>]";
     }
 }

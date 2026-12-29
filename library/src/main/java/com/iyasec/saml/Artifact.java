@@ -22,7 +22,13 @@ public final class Artifact {
 
     public record Parsed(int endpointIndex, byte[] sourceId) {}
 
-    public record Resolved(String xml, Element response) {}
+    /** The resolved Response. {@link #toString()} prints neither the XML nor the element. */
+    public record Resolved(String xml, Element response) {
+        @Override
+        public String toString() {
+            return "Resolved[xml=<redacted>, response=<redacted>]";
+        }
+    }
 
     private Artifact() {}
 

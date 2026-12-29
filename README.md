@@ -40,7 +40,9 @@ receiver.track(localId, login);
 receiver.start();
 ```
 
-The receiver lives in `com.iyasec.saml.ssf`. It discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`.
+The receiver lives in `com.iyasec.saml.ssf`. It discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked` and `identifier-changed`.
+
+The session index and the replay cache seal their entries with AES-256-GCM under a random per-process key, key them by HMAC rather than by identifier, end sessions after 24 hours idle or 30 days (`tokenCache.idleTimeoutSec`, `tokenCache.absoluteLifetimeSec`), and accept a shared `CacheStore` with a `CacheKeyProvider` for several processes: **[docs/token-cache.md](docs/token-cache.md)**.
 
 With `ssf.clientCertificate` and `ssf.clientKey` (both, or neither), the receiver presents that pair. Without them it presents the service provider's key pair. `ssf.addSubjects` defaults to true: each `track` queues Add Subject, and the last local session for a person queues Remove Subject.
 
@@ -126,7 +128,7 @@ One `ServiceProvider`, one `MemoryReplayCache`, one `MemorySessionIndex` and one
 
 - `ServiceProvider`: `login`, `acs`, `metadata`, `decide`, `decideSession` and `refreshMetadata` may run concurrently. A metadata refresh publishes the new identity provider metadata whole; a sign-in in progress uses either the old or the new.
 - `MemoryReplayCache.checkAndRecord` is atomic: of several threads presenting one assertion at once, exactly one is accepted.
-- `MemorySessionIndex` holds one lock for every method, so adding, removing and finding sessions from request threads and the receiver's thread is safe.
+- `MemorySessionIndex` changes each store entry by compare-and-set, so adding, removing and finding sessions from request threads, the receiver's thread and other processes sharing its store is safe.
 - `SignalsReceiver`: `track`, `untrack`, `pollOnce`, `verify`, `start` and `stop` may be called from any thread. `track` and `untrack` update the index and queue Add/Remove Subject under one lock, so the last call queued for a person matches whether they still have a session. Concurrent `pollOnce` calls share one poll. `start` starts once however many threads call it; `stop` cancels the next poll and shuts down the receiver's thread once a poll in progress finishes, and a later `start` makes a new one.
 
 Not shared, or set up before sharing:
