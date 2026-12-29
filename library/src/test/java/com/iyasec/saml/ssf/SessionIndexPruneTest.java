@@ -3,6 +3,8 @@
 package com.iyasec.saml.ssf;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import com.iyasec.saml.CacheKeyProvider;
 import com.iyasec.saml.CacheSeal;
@@ -102,5 +104,37 @@ class SessionIndexPruneTest {
         clock.advance(MemorySessionIndex.PRUNE_GRACE_MS);
         assertEquals(List.of("L-slow"), index.byPerson("p-slow"), "seen present again: no longer a suspect");
         assertEquals(List.of(slot), listed(store, keys, "p-slow"));
+    }
+
+    @Test
+    void theSeenAbsentMapStaysBoundedAndKeepsPruning() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        ManualClock clock = new ManualClock();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock).suspectBound(2);
+        for (String who : List.of("A", "B", "C", "D")) {
+            index.add(new MemorySessionIndex.Tracked("L-" + who, "p-" + who, null, null, null));
+            store.remove(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-" + who));
+        }
+        long grace = MemorySessionIndex.PRUNE_GRACE_MS;
+        index.byPerson("p-A");
+        index.byPerson("p-B");
+        index.byPerson("p-C");
+        assertEquals(2, index.suspects(), "full, none old: the least recently seen (A) made room");
+        clock.advance(grace);
+        assertEquals(List.of(), index.byPerson("p-C"));
+        assertNull(store.get(MemorySessionIndex.BY_PERSON, CacheSeal.slot(keys, MemorySessionIndex.BY_PERSON, "p-C")), "C pruned");
+        assertEquals(1, index.suspects());
+        index.byPerson("p-A");
+        assertNotNull(store.get(MemorySessionIndex.BY_PERSON, CacheSeal.slot(keys, MemorySessionIndex.BY_PERSON, "p-A")),
+            "A was evicted, so its grace starts again");
+        clock.advance(grace);
+        index.byPerson("p-D");
+        assertEquals(2, index.suspects(), "B, older than twice the grace, went first; A and D remain");
+        index.byPerson("p-A");
+        assertNull(store.get(MemorySessionIndex.BY_PERSON, CacheSeal.slot(keys, MemorySessionIndex.BY_PERSON, "p-A")),
+            "and pruning goes on at the bound");
+        assertNotNull(store.get(MemorySessionIndex.BY_PERSON, CacheSeal.slot(keys, MemorySessionIndex.BY_PERSON, "p-B")),
+            "B forgotten as a suspect: its list waits for a fresh grace");
     }
 }
