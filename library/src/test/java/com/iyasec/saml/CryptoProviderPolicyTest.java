@@ -138,12 +138,74 @@ class CryptoProviderPolicyTest {
         Element encryptedKey = (Element) Xml.parse(xml, "test").getDocumentElement().getElementsByTagNameNS(XENC, "EncryptedKey").item(0);
         assertEquals(32, IyaXmlProvider.INSTANCE.contentKey(encryptedKey, kw, XmlEncryption.AES256_GCM, 32, null, privateKey(p256.privateKeyPem())).length,
             "control: the right key unwraps it");
-        assertThrows(Exception.class, () -> IyaXmlProvider.INSTANCE.contentKey(encryptedKey, kw, XmlEncryption.AES256_GCM, 32, null, privateKey(p384.privateKeyPem())));
+        SamlError curve = assertThrows(SamlError.class,
+            () -> IyaXmlProvider.INSTANCE.contentKey(encryptedKey, kw, XmlEncryption.AES256_GCM, 32, null, privateKey(p384.privateKeyPem())));
+        assertEquals("the originator key is not on the decryption key's curve", curve.getMessage());
         for (String digest : List.of("http://www.w3.org/2000/09/xmldsig#sha1", "urn:iyasec:test:no-such-digest")) {
             Element changed = (Element) Xml.parse(xml, "test").getDocumentElement().getElementsByTagNameNS(XENC, "EncryptedKey").item(0);
             Element method = (Element) changed.getElementsByTagNameNS(Xml.DS, "DigestMethod").item(0);
             method.setAttribute("Algorithm", digest);
-            assertThrows(Exception.class, () -> IyaXmlProvider.INSTANCE.contentKey(changed, kw, XmlEncryption.AES256_GCM, 32, null, privateKey(p256.privateKeyPem())), digest);
+            SamlError refused = assertThrows(SamlError.class,
+                () -> IyaXmlProvider.INSTANCE.contentKey(changed, kw, XmlEncryption.AES256_GCM, 32, null, privateKey(p256.privateKeyPem())), digest);
+            assertTrue(refused.getMessage().startsWith("the ConcatKDF digest "), refused.getMessage());
         }
+    }
+
+    private static java.security.PrivateKey jdkRsa(String pem) throws Exception {
+        String body = pem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s+", "");
+        return KeyFactory.getInstance("RSA").generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(Base64.getDecoder().decode(body)));
+    }
+
+    private static Element first(Element root, String local) {
+        return (Element) root.getElementsByTagNameNS(XENC, local).item(0);
+    }
+
+    private static void removeDecoys(Element root) {
+        org.w3c.dom.NodeList extras = root.getElementsByTagNameNS("urn:test", "Extra");
+        for (int index = extras.getLength() - 1; index >= 0; index--) extras.item(index).getParentNode().removeChild(extras.item(index));
+    }
+
+    /** SantuarioXmlProvider called directly: the structure, the OAEP parameters and the RSA key size. */
+    @Test
+    void santuarioDecryptionCalledDirectlyRepeatsThePolicy() throws Exception {
+        SantuarioXmlProvider.init();
+        Keys.Generated rsa = Keys.generate("rsa", 2048);
+        java.security.PrivateKey jdk = jdkRsa(rsa.privateKeyPem());
+        String oaep = "http://www.w3.org/2009/xmlenc11#rsa-oaep";
+        String gcm = XmlEncryption.AES256_GCM;
+        String real = "<real/>";
+        // A second wrapped key inside the EncryptedKey: refused, where the clean key unwraps.
+        Element keyDecoy = Xml.parse(TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), "key", real, "<decoy/>"), "test").getDocumentElement();
+        SamlError structure = assertThrows(SamlError.class,
+            () -> SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null));
+        assertEquals(XmlEncryption.FAILED, structure.getMessage());
+        removeDecoys(keyDecoy);
+        assertEquals(32, SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null).length, "control");
+        // A CBC decoy in the EncryptedData: refused, where the same content key decrypts the clean element.
+        Element contentDecoy = Xml.parse(TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), "content", real, "<decoy/>"), "test").getDocumentElement();
+        byte[] cek = SantuarioXmlProvider.INSTANCE.contentKey(first(contentDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null);
+        SamlError content = assertThrows(SamlError.class,
+            () -> SantuarioXmlProvider.INSTANCE.decryptContent(first(contentDecoy, "EncryptedData"), gcm, cek));
+        assertEquals(XmlEncryption.FAILED, content.getMessage());
+        removeDecoys(contentDecoy);
+        assertEquals(real, new String(SantuarioXmlProvider.INSTANCE.decryptContent(first(contentDecoy, "EncryptedData"), gcm, cek), StandardCharsets.UTF_8), "control");
+        // An OAEP digest the library does not accept.
+        Element digest = Xml.parse(TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), "key", real, "<decoy/>"), "test").getDocumentElement();
+        removeDecoys(digest);
+        Element digestMethod = (Element) first(digest, "EncryptedKey").getElementsByTagNameNS(Xml.DS, "DigestMethod").item(0);
+        digestMethod.setAttribute("Algorithm", "http://www.w3.org/2001/04/xmldsig-more#md5");
+        SamlError parameters = assertThrows(SamlError.class,
+            () -> SantuarioXmlProvider.INSTANCE.contentKey(first(digest, "EncryptedKey"), oaep, gcm, 32, jdk, null));
+        assertTrue(parameters.getMessage().startsWith("the OAEP digest "), parameters.getMessage());
+        // A 1024-bit RSA key, refused before it is used (built from numbers alone; it decrypts nothing).
+        byte[] modulus = new byte[128];
+        new java.security.SecureRandom().nextBytes(modulus);
+        modulus[0] |= (byte) 0x80;
+        modulus[127] |= 1;
+        java.security.PrivateKey small = KeyFactory.getInstance("RSA").generatePrivate(
+            new java.security.spec.RSAPrivateKeySpec(new java.math.BigInteger(1, modulus), java.math.BigInteger.valueOf(65537)));
+        IllegalArgumentException size = assertThrows(IllegalArgumentException.class,
+            () -> SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, small, null));
+        assertEquals("RSA-OAEP needs an RSA key of at least 2048 bits", size.getMessage());
     }
 }

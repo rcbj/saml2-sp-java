@@ -222,7 +222,8 @@ public final class SignalsReceiver {
             reportPepStream(true);
             mine.complete(result);
             return result;
-        } catch (RuntimeException err) {
+        } catch (RuntimeException | Error err) {
+            // An Error too: a caller waiting on this poll gets an error, never a hang or false.
             Caught.error(err);
             reportPepStream(false);
             mine.completeExceptionally(err);
@@ -247,9 +248,17 @@ public final class SignalsReceiver {
         long delay = pollIntervalMs;
         try {
             if (pollOnce()) delay = 0;
-        } catch (Exception err) {
+        } catch (VirtualMachineError err) {
+            // The JVM itself is failing: stop polling, report the stream down, and let it go.
+            Caught.error(err);
+            log.error("ssf: poll-loop-fatal: polling stopped: " + err);
+            stop();
+            throw err;
+        } catch (Throwable err) {
+            // Anything else, an Error from a handler or a library included, is one failed poll:
+            // the loop backs off and continues rather than ending with nothing reported.
             Caught.warn(err);
-            log.warn("ssf: poll failed: " + err);
+            log.warn("ssf: poll-failed: " + err);
             delay = Math.min(pollIntervalMs * 4L, 60_000L);
         }
         synchronized (lifecycle) {

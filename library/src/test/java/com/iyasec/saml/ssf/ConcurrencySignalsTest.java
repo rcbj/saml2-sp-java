@@ -153,6 +153,74 @@ class ConcurrencySignalsTest {
         assertEquals(0, lost.get(), "sessions missing right after add, or already gone at take");
     }
 
+    /**
+     * An Error thrown while a poll is handled (here by the application's onEndSessions, the
+     * stand-in for any library a poll runs) fails that poll only: the polling thread backs
+     * off and polls again, and the event is delivered on the next poll.
+     */
+    @Test
+    void thePollingThreadSurvivesAnError() throws Exception {
+        Transmitter own = Transmitter.start();
+        try {
+            AtomicInteger calls = new AtomicInteger();
+            List<String> ended = new CopyOnWriteArrayList<>();
+            SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> {
+                if (calls.getAndIncrement() == 0) throw new AssertionError("an Error injected into the first delivery");
+                ended.addAll(ids);
+            }).pollIntervalMs(5).log(quiet());
+            receiver.start();
+            try {
+                receiver.track("survivor-1", login("survivor"));
+                own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:survivor"));
+                long deadline = System.nanoTime() + 20_000_000_000L;
+                while (ended.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+                assertEquals(List.of("survivor-1"), ended);
+                assertTrue(calls.get() >= 2, "the event was delivered again after the Error");
+            } finally {
+                receiver.stop();
+            }
+        } finally {
+            own.server.stop(0);
+        }
+    }
+
+    /** A caller of pollOnce() while a poll fails with an Error gets an error, not false and not a hang. */
+    @Test
+    void aPollThatFailsWithAnErrorFailsEveryCallerWaitingOnIt() throws Exception {
+        Transmitter own = Transmitter.start();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> {
+                entered.countDown();
+                spin(100_000_000L);
+                throw new AssertionError("an Error injected into every delivery");
+            }).pollIntervalMs(60_000).log(quiet());
+            receiver.start();
+            receiver.stop();
+            receiver.track("waiter-1", login("waiter"));
+            own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:waiter"));
+            CyclicBarrier barrier = new CyclicBarrier(4);
+            List<Future<Boolean>> all = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                all.add(pool.submit(() -> {
+                    await(barrier);
+                    return receiver.pollOnce();
+                }));
+            }
+            assertTrue(entered.await(20, java.util.concurrent.TimeUnit.SECONDS));
+            for (Future<Boolean> future : all) {
+                java.util.concurrent.ExecutionException failed = org.junit.jupiter.api.Assertions.assertThrows(
+                    java.util.concurrent.ExecutionException.class, () -> future.get(30, java.util.concurrent.TimeUnit.SECONDS));
+                Throwable cause = failed.getCause();
+                assertTrue(cause instanceof AssertionError || cause instanceof com.iyasec.saml.SamlError, String.valueOf(cause));
+            }
+        } finally {
+            pool.shutdownNow();
+            own.server.stop(0);
+        }
+    }
+
     /** A session-revoked event for alice, while alice and bob are signed in, ends alice's sessions only. */
     @Test
     void aRevocationForOneUserEndsOnlyTheirSessions() throws Exception {

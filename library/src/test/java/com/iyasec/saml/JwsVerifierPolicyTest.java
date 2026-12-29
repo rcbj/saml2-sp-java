@@ -148,6 +148,9 @@ class JwsVerifierPolicyTest {
         assertEquals("signature", refused.code);
         String unclosed = "{\"a\":" + "[".repeat(50_000);
         assertThrows(IllegalArgumentException.class, () -> Json.parse(unclosed));
+        String overTheLimit = "{\"a\":" + "[".repeat(Json.MAX_DEPTH) + "]".repeat(Json.MAX_DEPTH) + "}";
+        IllegalArgumentException deeper = assertThrows(IllegalArgumentException.class, () -> Json.parse(overTheLimit));
+        assertEquals("JSON nested deeper than 64", deeper.getMessage());
         String atTheLimit = "{\"a\":" + "[".repeat(Json.MAX_DEPTH - 1) + "]".repeat(Json.MAX_DEPTH - 1) + "}";
         assertTrue(Json.parse(atTheLimit) instanceof Map);
         String escaped = "{\"a\":\"[[[\\\"[[[\"}";
