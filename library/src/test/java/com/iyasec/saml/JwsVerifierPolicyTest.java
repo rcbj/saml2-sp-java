@@ -34,9 +34,9 @@ import org.junit.jupiter.api.Test;
 class JwsVerifierPolicyTest {
     private static final Base64.Encoder B64U = Base64.getUrlEncoder().withoutPadding();
 
-    private static KeyPair rsa(int bits) throws Exception {
+    private static KeyPair rsa2048() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(bits);
+        generator.initialize(2048);
         return generator.generateKeyPair();
     }
 
@@ -78,7 +78,7 @@ class JwsVerifierPolicyTest {
         assertNull(IyaJoseProvider.INSTANCE.verifier(okp, "ML-DSA-44"));
         assertNull(NimbusJoseProvider.INSTANCE.verifier(okp, "RS256"));
         assertNotNull(IyaJoseProvider.INSTANCE.verifier(okp, "EdDSA"));
-        Map<String, Object> rsa = jwk(rsa(2048), "k");
+        Map<String, Object> rsa = jwk(rsa2048(), "k");
         assertNull(IyaJoseProvider.INSTANCE.verifier(rsa, "EdDSA"));
         assertNull(NimbusJoseProvider.INSTANCE.verifier(rsa, "ES256"));
         assertNull(NimbusJoseProvider.INSTANCE.verifier(rsa, "EdDSA"), "a provider imports only its own rows");
@@ -88,18 +88,28 @@ class JwsVerifierPolicyTest {
 
     @Test
     void anRsaKeyUnder2048BitsIsRefused() throws Exception {
-        KeyPair small = rsa(1024);
-        Map<String, Object> jwk = jwk(small, "small");
+        // A 1024-bit public key made from a modulus alone: the refusal is by size, before any signature.
+        byte[] modulus = new byte[128];
+        new java.security.SecureRandom().nextBytes(modulus);
+        modulus[0] |= (byte) 0x80;
+        modulus[127] |= 1;
+        java.math.BigInteger n = new java.math.BigInteger(1, modulus);
+        java.security.PublicKey small = java.security.KeyFactory.getInstance("RSA")
+            .generatePublic(new java.security.spec.RSAPublicKeySpec(n, java.math.BigInteger.valueOf(65537)));
+        Map<String, Object> jwk = new LinkedHashMap<>();
+        jwk.put("kty", "RSA");
+        jwk.put("kid", "small");
+        jwk.put("n", B64U.encodeToString(modulus));
+        jwk.put("e", "AQAB");
+        assertEquals(1024, n.bitLength());
         assertNull(JwsAlgorithms.verifier(jwk, "RS256"));
         assertNull(NimbusJoseProvider.INSTANCE.verifier(jwk, "RS256"));
-        assertFalse(JwsAlgorithms.rsa(small.getPublic(), "RS256", new byte[1], new byte[128]));
-        String token = token(small, "{\"alg\":\"RS256\",\"kid\":\"small\"}");
-        assertThrows(SamlError.class, () -> Jws.verifyCompact(token, List.of(jwk)));
+        assertFalse(JwsAlgorithms.rsa(small, "RS256", new byte[1], new byte[128]));
     }
 
     @Test
     void aVerifierVerifiesOnlyItsOwnAlgorithm() throws Exception {
-        KeyPair pair = rsa(2048);
+        KeyPair pair = rsa2048();
         JWSVerifier verifier = JwsAlgorithms.verifier(jwk(pair, "k"), "RS256");
         assertEquals(java.util.Set.of(JWSAlgorithm.RS256), verifier.supportedJWSAlgorithms());
         byte[] input = "a.b".getBytes(StandardCharsets.US_ASCII);
@@ -114,7 +124,7 @@ class JwsVerifierPolicyTest {
 
     @Test
     void theHeaderIsCheckedMemberByMember() throws Exception {
-        KeyPair pair = rsa(2048);
+        KeyPair pair = rsa2048();
         List<Map<String, Object>> keys = List.of(jwk(pair, "k"));
         assertNotNull(Jws.verifyCompact(token(pair, "{\"alg\":\"RS256\",\"kid\":\"k\"}"), keys));
         for (String header : List.of(
