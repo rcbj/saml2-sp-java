@@ -128,7 +128,8 @@ class TokenCacheTest {
     @Test
     void anEntryThatDoesNotOpenIsDeletedAndAbsent() {
         CacheStore store = new MemoryCacheStore();
-        CacheKeyProvider keys = provider();
+        byte[] slots = key();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", slots);
         MemorySessionIndex index = new MemorySessionIndex(store, keys);
         index.add(new MemorySessionIndex.Tracked("L-x", "p-x", null, null, null));
         String slot = CacheSeal.slot(keys, "saml-session", "L-x");
@@ -136,7 +137,8 @@ class TokenCacheTest {
         assertFalse(index.contains("L-x"));
         assertNull(store.get("saml-session", slot));
         assertEquals(List.of(), index.byPerson("p-x"));
-        MemorySessionIndex rotated = new MemorySessionIndex(store, provider());
+        // The same slots and kid, another sealing key: the tag fails under a key it holds.
+        MemorySessionIndex rotated = new MemorySessionIndex(store, CacheKeyProvider.of(Map.of("k1", key()), "k1", slots));
         index.add(new MemorySessionIndex.Tracked("L-y", "p-y", null, null, null));
         assertFalse(rotated.contains("L-y"), "another key under the same kid: the tag fails");
         assertFalse(index.contains("L-y"), "and the entry is deleted");
