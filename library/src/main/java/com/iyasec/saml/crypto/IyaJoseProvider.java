@@ -3,6 +3,7 @@
 package com.iyasec.saml.crypto;
 
 import com.iyasec.saml.Caught;
+import com.iyasec.saml.JwsAlgorithms;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.JWSVerifier;
@@ -82,7 +83,10 @@ public final class IyaJoseProvider implements JoseProvider {
 
     @Override
     public JWSVerifier verifier(Map<String, ?> jwk, String alg) {
-        return new Verifier(jwk, alg);
+        // The policy again, so a direct caller cannot import a key for an algorithm it does not fit
+        // (an OKP key only for EdDSA and Ed25519, an AKP key only for its own alg).
+        if (AlgorithmTable.jose(alg) != this || !JwsAlgorithms.keyFits(jwk, alg)) return null;
+        return new PinnedVerifier(new Verifier(jwk, alg), alg);
     }
 
     /** A Nimbus {@link JWSVerifier} over {@link #verify}; it refuses a {@code crit} header as Nimbus's own do. */
@@ -116,7 +120,7 @@ public final class IyaJoseProvider implements JoseProvider {
 
     /** Verifies one of this provider's algorithms; a malformed key or signature is false, and the reason is logged. */
     static boolean verify(Map<String, ?> jwk, String alg, byte[] input, byte[] signature) {
-        if (input == null || signature == null) return false;
+        if (input == null || signature == null || !JwsAlgorithms.keyFits(jwk, alg)) return false;
         try {
             if ("EdDSA".equals(alg) || "Ed25519".equals(alg)) {
                 return eddsa(text(jwk.get("crv")), b64u(jwk.get("x")), input, signature);

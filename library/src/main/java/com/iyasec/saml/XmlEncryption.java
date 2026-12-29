@@ -199,6 +199,7 @@ public final class XmlEncryption {
     public static String decryptElement(Element encrypted, DecryptionKey key, boolean allowCbc) {
         Element data = child(encrypted, XENC, "EncryptedData");
         if (data == null) fail("<" + encrypted.getLocalName() + "> has no EncryptedData");
+        onlyDirect(data);
         String alg = algorithm(child(data, XENC, "EncryptionMethod"));
         CipherSpec cipher = CIPHERS.get(alg);
         if (cipher == null) fail("the content is encrypted with " + named(alg) + ", which is not supported (AES-GCM; AES-CBC only when allowed)");
@@ -218,6 +219,35 @@ public final class XmlEncryption {
         return new String(plain, StandardCharsets.UTF_8);
     }
 
+    /**
+     * Refuses, with the one error, an EncryptedData or EncryptedKey whose EncryptionMethod or
+     * CipherData is anything but its one direct child: the checks here read the direct child,
+     * and a decoy anywhere else below the element (outside an EncryptedKey it carries, which is
+     * checked on its own) must not be what the cryptography reads instead.
+     */
+    private static void onlyDirect(Element owner) {
+        for (String local : List.of("EncryptionMethod", "CipherData")) {
+            Element direct = child(owner, XENC, local);
+            int count = 0;
+            for (Element found : descendants(owner, XENC, local)) {
+                if (insideAnotherEncryptedKey(found, owner)) continue;
+                if (found != direct) throw new SamlError("decryption", FAILED);
+                count++;
+            }
+            if (count > 1) throw new SamlError("decryption", FAILED);
+        }
+        for (Element found : descendants(owner, XENC, "CipherReference")) {
+            if (!insideAnotherEncryptedKey(found, owner)) throw new SamlError("decryption", FAILED);
+        }
+    }
+
+    private static boolean insideAnotherEncryptedKey(Element found, Element owner) {
+        for (org.w3c.dom.Node node = found.getParentNode(); node != null && node != owner; node = node.getParentNode()) {
+            if (node instanceof Element element && XENC.equals(element.getNamespaceURI()) && "EncryptedKey".equals(element.getLocalName())) return true;
+        }
+        return false;
+    }
+
     /** A CipherValue's octets; a CipherReference is never followed, and its absence is the one error. */
     private static byte[] cipherValue(Element owner) {
         Element cipherData = child(owner, XENC, "CipherData");
@@ -227,6 +257,7 @@ public final class XmlEncryption {
     }
 
     private static byte[] contentKey(Element encryptedKey, DecryptionKey key, String contentAlg, int keyLength) {
+        onlyDirect(encryptedKey);
         Element method = child(encryptedKey, XENC, "EncryptionMethod");
         String alg = algorithm(method);
         byte[] out;

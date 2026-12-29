@@ -206,4 +206,39 @@ class XmlEncryptionTest {
             }
         }
     }
+
+    @Test
+    void anEncryptionMethodOrCipherDataOutsideItsPlaceIsRefusedWithTheOneError() throws Exception {
+        String xenc = "http://www.w3.org/2001/04/xmlenc#";
+        String cbc = xenc + "aes128-cbc";
+        for (Map<String, Object> vector : vectors()) {
+            XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+            for (String owner : List.of("EncryptedData", "EncryptedKey")) {
+                for (String extra : List.of("EncryptionMethod", "CipherData")) {
+                    Element encrypted = element(String.valueOf(vector.get("encrypted_xml")));
+                    Element target = (Element) encrypted.getElementsByTagNameNS(xenc, owner).item(0);
+                    org.w3c.dom.Document document = target.getOwnerDocument();
+                    Element holder = document.createElementNS("urn:test", "t:Extra");
+                    if ("EncryptionMethod".equals(extra)) {
+                        Element method = document.createElementNS(xenc, "xenc:EncryptionMethod");
+                        method.setAttribute("Algorithm", "EncryptedData".equals(owner) ? cbc : xenc + "rsa-1_5");
+                        holder.appendChild(method);
+                        target.insertBefore(holder, target.getFirstChild());
+                    } else {
+                        Element cipherData = document.createElementNS(xenc, "xenc:CipherData");
+                        Element reference = document.createElementNS(xenc, "xenc:CipherReference");
+                        reference.setAttribute("URI", "#elsewhere");
+                        cipherData.appendChild(reference);
+                        holder.appendChild(cipherData);
+                        target.appendChild(holder);
+                    }
+                    String label = vector.get("file") + " " + owner + " " + extra;
+                    for (boolean allowCbc : List.of(false, true)) {
+                        SamlError refused = assertThrows(SamlError.class, () -> XmlEncryption.decryptElement(encrypted, key, allowCbc), label);
+                        assertEquals(XmlEncryption.FAILED, refused.getMessage(), label);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -15,8 +15,10 @@ import java.util.Map;
  */
 public interface JoseProvider {
     /**
-     * Imports a public JWK as a verifier for one algorithm. The caller has already checked
-     * that the key fits the algorithm ({@code JwsAlgorithms.keyFits}).
+     * Imports a public JWK as a verifier for one algorithm. The key must fit it
+     * ({@code JwsAlgorithms.keyFits}, checked again here), the table must route the algorithm to
+     * this provider, and an RSA key must have at least 2048 bits; the verifier accepts only a
+     * header with that {@code alg}, and none with {@code crit} or {@code b64}.
      *
      * @return the verifier, or null when the key cannot be used (it is then skipped, and the
      *     reason is logged)

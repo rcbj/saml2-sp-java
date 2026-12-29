@@ -109,6 +109,21 @@ public final class XmlSignature {
         return !Xml.children(element, Xml.DS, "Signature").isEmpty();
     }
 
+    /**
+     * Verifies the one enveloped signature of an element against the trusted certificates.
+     *
+     * <p><b>The caller's DOM is changed by this call</b>: the element's {@code ID} attribute is
+     * registered as an ID ({@code setIdAttributeNS}), which stays, so Santuario's secure
+     * validation can resolve the Reference; and an ECDSA SignatureValue sent DER-encoded is
+     * replaced by its raw r||s form while it is checked and put back afterwards, so a caller
+     * that reads the same DOM from another thread during the call may see the raw form.
+     *
+     * @param element the signed element; its one Signature must reference it and nothing else
+     * @param certs the certificates whose keys may have signed it
+     * @param what the element's name in an error message
+     * @return the signed content: the element, serialized; null when it carries no Signature
+     * @throws SamlError when it is not signed, or not by one of the certificates
+     */
     public static String verifySigned(Element element, List<X509Certificate> certs, String what) {
         Element signature = Xml.child(element, Xml.DS, "Signature");
         if (signature == null) return null;

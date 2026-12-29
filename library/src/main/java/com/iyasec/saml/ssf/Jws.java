@@ -46,6 +46,10 @@ public final class Jws {
         if (header.containsKey("crit")) {
             throw new SamlError("signature", "the SET's header has a crit member this receiver does not understand");
         }
+        if (header.containsKey("b64")) {
+            // RFC 7797's unencoded payload is not for a SET (RFC 8417 section 2.2's compact JWS).
+            throw new SamlError("signature", "the SET's header has a b64 member, which this receiver does not accept");
+        }
         String kid = header.get("kid") instanceof String text ? text : null;
         List<Map<String, Object>> candidates = keys.stream().filter(key ->
             (kid == null || kid.equals(key.get("kid"))) && JwsAlgorithms.keyFits(key, alg)

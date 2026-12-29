@@ -12,6 +12,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.apache.xml.security.Init;
 import org.apache.xml.security.algorithms.SignatureAlgorithm;
 import org.apache.xml.security.encryption.EncryptedKey;
+import org.apache.xml.security.encryption.CipherData;
+import org.apache.xml.security.encryption.EncryptedData;
 import org.apache.xml.security.encryption.XMLCipher;
 import org.apache.xml.security.signature.Reference;
 import org.apache.xml.security.signature.SignedInfo;
@@ -47,8 +49,8 @@ public final class SantuarioXmlProvider implements XmlProvider {
     static {
         // Class initialisation runs once, under the JVM's lock: no call registers anything.
         Init.init();
-        IyaXmlProvider.registerSignatureMethods();
         FACTORY.setNamespaceAware(true);
+        IyaXmlProvider.registerSignatureMethods();
         INSTANCE = new SantuarioXmlProvider();
     }
 
@@ -60,6 +62,16 @@ public final class SantuarioXmlProvider implements XmlProvider {
         if (INSTANCE == null) throw new IllegalStateException("xmlsec is not initialised");
     }
 
+    /** A new empty document, for a {@link SignatureAlgorithm} that signs or verifies octets. */
+    static Document emptyDocument() throws Exception {
+        return scratch();
+    }
+
+    /** Fails unless an {@link Provider#IYA} SignatureMethod is still this library's implementation. */
+    private static void checkOurs(String method) {
+        if (AlgorithmTable.provider(AlgorithmTable.Kind.XML_SIGNATURE_METHOD, method) == Provider.IYA) IyaXmlProvider.ours(method);
+    }
+
     private static Document scratch() throws Exception {
         synchronized (FACTORY) {
             return FACTORY.newDocumentBuilder().newDocument();
@@ -69,6 +81,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
     @Override
     public boolean verifyValue(String method, PublicKey key, byte[] data, byte[] signature) {
         try {
+            checkOurs(method);
             SignatureAlgorithm algorithm = new SignatureAlgorithm(scratch(), method);
             algorithm.initVerify(key);
             algorithm.update(data);
@@ -81,6 +94,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
 
     @Override
     public byte[] signValue(String method, Key key, byte[] data) throws Exception {
+        checkOurs(method);
         SignatureAlgorithm algorithm = new SignatureAlgorithm(scratch(), method);
         algorithm.initSign(key);
         algorithm.update(data);
@@ -91,6 +105,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
     public boolean verifyEnveloped(Element signature, Element target, PublicKey key) {
         try {
             XMLSignature xml = new XMLSignature(signature, "", true);
+            checkOurs(xml.getSignedInfo().getSignatureMethodURI());
             if (!xml.checkSignatureValue(key)) return false;
             // Use only what Santuario verified: the one Reference must have resolved to the
             // element being consumed, not to another element with the same ID.
@@ -106,6 +121,7 @@ public final class SantuarioXmlProvider implements XmlProvider {
 
     @Override
     public Element signEnveloped(Element target, String id, Node before, String method, String digestMethod, Key key) throws Exception {
+        checkOurs(method);
         Document document = target.getOwnerDocument();
         XMLSignature xml = new XMLSignature(document, "", method, EXC_C14N);
         target.insertBefore(xml.getElement(), before);
@@ -149,6 +165,9 @@ public final class SantuarioXmlProvider implements XmlProvider {
         if (!method.equals(loaded.getEncryptionMethod().getAlgorithm())) {
             throw new IllegalArgumentException("the key method is not " + method);
         }
+        if (loaded.getCipherData().getDataType() != CipherData.VALUE_TYPE) {
+            throw new IllegalArgumentException("the EncryptedKey carries no CipherValue");
+        }
         Key unwrapped = cipher.decryptKey(loaded, contentCipher);
         return unwrapped.getEncoded();
     }
@@ -158,6 +177,14 @@ public final class SantuarioXmlProvider implements XmlProvider {
         XMLCipher cipher = XMLCipher.getInstance(contentCipher);
         cipher.setSecureValidation(true);
         cipher.init(XMLCipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"));
+        // What Santuario will read, checked against what the caller's allow-list routed here.
+        EncryptedData loaded = cipher.loadEncryptedData(encryptedData.getOwnerDocument(), encryptedData);
+        if (!contentCipher.equals(loaded.getEncryptionMethod().getAlgorithm())) {
+            throw new IllegalArgumentException("the content cipher is not " + contentCipher);
+        }
+        if (loaded.getCipherData().getDataType() != CipherData.VALUE_TYPE) {
+            throw new IllegalArgumentException("the EncryptedData carries no CipherValue");
+        }
         return cipher.decryptToByteArray(encryptedData);
     }
 }

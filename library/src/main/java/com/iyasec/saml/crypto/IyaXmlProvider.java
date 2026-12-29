@@ -90,10 +90,19 @@ public final class IyaXmlProvider implements XmlProvider {
 
     private IyaXmlProvider() {}
 
+    /** What {@link PostQuantumSpi#engineGetJCEProviderName} answers, so a registration can be told to be ours. */
+    static final String SPI_PROVIDER_NAME = "com.iyasec.saml.crypto.IyaXmlProvider (Bouncy Castle lightweight API)";
+
     /**
      * Registers the SPI of every {@link Provider#IYA} SignatureMethod row with Santuario. Called
      * once, from {@link SantuarioXmlProvider}'s class initialiser; a row moved to
      * {@link Provider#STANDARD} is no longer registered, so Santuario's own implementation runs.
+     *
+     * <p><b>The registration is process-wide</b>: Santuario keeps one table of SignatureMethod
+     * implementations per JVM (per class loader), shared by every component that uses it. When
+     * another component registered one of these URIs first, the implementation it registered is
+     * not this library's, and this class refuses to initialise (fail closed) rather than verify
+     * with code it has not chosen; {@link #ours} is also checked at every use.
      */
     static void registerSignatureMethods() {
         for (AlgorithmTable.Row row : AlgorithmTable.rows(AlgorithmTable.Kind.XML_SIGNATURE_METHOD, Provider.IYA)) {
@@ -102,12 +111,32 @@ public final class IyaXmlProvider implements XmlProvider {
             try {
                 SignatureAlgorithm.register(row.name(), spi);
             } catch (AlgorithmAlreadyRegisteredException err) {
-                // Another component of the application registered it first; theirs runs.
+                // Registered before: by this library in another initialisation, or by someone else.
                 Caught.warn(err);
             } catch (Exception err) {
                 Caught.error(err);
                 throw new IllegalStateException("the SignatureMethod " + row.name() + " cannot be registered", err);
             }
+            ours(row.name());
+        }
+    }
+
+    /**
+     * Fails unless Santuario's implementation of the SignatureMethod is this library's.
+     *
+     * @throws IllegalStateException when another implementation is registered for the URI
+     */
+    static void ours(String uri) {
+        String provider;
+        try {
+            provider = new SignatureAlgorithm(SantuarioXmlProvider.emptyDocument(), uri).getJCEProviderName();
+        } catch (Exception err) {
+            Caught.error(err);
+            throw new IllegalStateException("the SignatureMethod " + uri + " has no usable implementation", err);
+        }
+        if (!SPI_PROVIDER_NAME.equals(provider)) {
+            throw new IllegalStateException("the SignatureMethod " + uri + " is registered with Santuario by another component ("
+                + provider + "); this library does not use it");
         }
     }
 
@@ -313,7 +342,7 @@ public final class IyaXmlProvider implements XmlProvider {
 
         @Override
         protected String engineGetJCEProviderName() {
-            return "Bouncy Castle lightweight API";
+            return SPI_PROVIDER_NAME;
         }
 
         @Override

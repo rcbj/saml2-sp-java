@@ -3,6 +3,7 @@
 package com.iyasec.saml.crypto;
 
 import com.iyasec.saml.Caught;
+import com.iyasec.saml.JwsAlgorithms;
 import com.nimbusds.jose.JWSVerifier;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jose.crypto.RSASSAVerifier;
@@ -32,6 +33,13 @@ public final class NimbusJoseProvider implements JoseProvider {
 
     @Override
     public JWSVerifier verifier(Map<String, ?> jwk, String alg) {
+        // The policy again, so a direct caller cannot import a key for an algorithm it does not fit.
+        if (AlgorithmTable.jose(alg) != this || !JwsAlgorithms.keyFits(jwk, alg)) return null;
+        JWSVerifier verifier = unpinned(jwk);
+        return verifier == null ? null : new PinnedVerifier(verifier, alg);
+    }
+
+    private static JWSVerifier unpinned(Map<String, ?> jwk) {
         try {
             String kty = text(jwk.get("kty"));
             if ("RSA".equals(kty)) {
