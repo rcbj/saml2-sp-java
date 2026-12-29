@@ -107,8 +107,25 @@ public final class SignalsReceiver {
 
     public SignalsReceiver tls(Map<String, String> tls) { this.tls = tls == null ? Map.of() : tls; return this; }
     public SignalsReceiver headers(Supplier<Map<String, String>> headers) { this.headers = headers == null ? Map::of : headers; return this; }
+    /** The event types to ask the stream for (plus what {@link #endOn} adds beyond its defaults). */
     public SignalsReceiver eventsRequested(List<String> events) { this.eventsRequested = new ArrayList<>(events); return this; }
+
+    /**
+     * The event types that end the sessions they name. A type named here
+     * beyond {@link Events#DEFAULT_ENDING_EVENTS} (RISC {@code identifier-changed},
+     * CAEP {@code credential-change}) is requested as well, so a receiver that
+     * names none asks its stream for exactly what it did before.
+     */
     public SignalsReceiver endOn(List<String> events) { this.endOn = new ArrayList<>(events); return this; }
+
+    /** What this receiver asks its stream for: {@link #eventsRequested} and what {@link #endOn} adds. */
+    private List<String> requested() {
+        List<String> out = new ArrayList<>(eventsRequested);
+        for (String event : endOn) {
+            if (!Events.DEFAULT_ENDING_EVENTS.contains(event) && !out.contains(event)) out.add(event);
+        }
+        return out;
+    }
     public SignalsReceiver sessionIndex(MemorySessionIndex index) { this.index = index; return this; }
     public SignalsReceiver subjectAttribute(String attribute) { this.subjectAttribute = attribute; return this; }
     public SignalsReceiver description(String description) { this.description = description; return this; }
@@ -136,7 +153,7 @@ public final class SignalsReceiver {
     public MemorySessionIndex sessionIndex() { return index; }
 
     /** The event types this receiver asks its stream for. */
-    public List<String> eventsRequested() { return List.copyOf(eventsRequested); }
+    public List<String> eventsRequested() { return List.copyOf(requested()); }
 
     /** The last Add/Remove Subject refusal or failure. These are never fatal and never retried. */
     public String subjectError() { return subjectError; }
@@ -495,7 +512,7 @@ public final class SignalsReceiver {
         }
         Map<String, Object> createdBody = new LinkedHashMap<>();
         createdBody.put("delivery", Map.of("method", POLL_METHOD));
-        createdBody.put("events_requested", eventsRequested);
+        createdBody.put("events_requested", requested());
         if (description != null && !description.isEmpty()) createdBody.put("description", description);
         Reply created = call("POST", endpoint, createdBody);
         Map<String, Object> stream = created.json instanceof Map<?, ?> map ? cast(map) : Map.of();
@@ -515,7 +532,7 @@ public final class SignalsReceiver {
         if (requested == null) requested = stringList(found.get("events_delivered"));
         if (requested == null) return found;
         List<String> missing = new ArrayList<>();
-        for (String event : eventsRequested) if (!requested.contains(event)) missing.add(event);
+        for (String event : requested()) if (!requested.contains(event)) missing.add(event);
         if (missing.isEmpty()) return found;
         String streamId = String.valueOf(found.get("stream_id"));
         List<String> merged = new ArrayList<>(requested);

@@ -45,6 +45,13 @@ public class SamlLogin {
      * {@link #USERNAME_ATTRIBUTES} the assertion carries, or null when it
      * carries none. A transient NameID is not a username.
      */
+    /** Names the binding and the assertion ID only: the rest identifies a person or a session. */
+    @Override
+    public String toString() {
+        return "SamlLogin[binding=" + binding + ", assertionId=" + assertionId + ", issuer=" + issuer
+            + ", nameId=<redacted>, sessionIndex=<redacted>, attributes=<redacted>, relayState=<redacted>]";
+    }
+
     public String username() {
         if (attributes == null) return null;
         for (String name : USERNAME_ATTRIBUTES) {

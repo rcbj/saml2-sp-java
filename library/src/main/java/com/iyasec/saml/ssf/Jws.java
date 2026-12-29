@@ -28,7 +28,13 @@ public final class Jws {
     /** Every algorithm a Security Event Token may be signed with (JwsAlgorithms.ASYMMETRIC). */
     public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
 
-    public record Verified(Map<String, Object> header, Map<String, Object> payload) {}
+    /** A verified token. {@link #toString()} prints the header only: the payload names people. */
+    public record Verified(Map<String, Object> header, Map<String, Object> payload) {
+        @Override
+        public String toString() {
+            return "Verified[header=" + header + ", payload=<redacted>]";
+        }
+    }
 
     private Jws() {}
 

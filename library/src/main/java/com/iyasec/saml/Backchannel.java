@@ -27,7 +27,13 @@ public final class Backchannel {
     public static final int MAX_BYTES = 2 * 1024 * 1024;
     public static final Duration TIMEOUT = Duration.ofSeconds(15);
 
-    public record Answer(int status, String contentType, String body) {}
+    /** One answer. {@link #toString()} does not print the body, which may carry an assertion. */
+    public record Answer(int status, String contentType, String body) {
+        @Override
+        public String toString() {
+            return "Answer[status=" + status + ", contentType=" + contentType + ", body=<redacted>]";
+        }
+    }
 
     private Backchannel() {}
 
