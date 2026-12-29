@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml;
 
-import java.math.BigInteger;
+import com.iyasec.saml.crypto.AlgorithmTable;
+import com.iyasec.saml.crypto.XmlProvider;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -16,30 +19,14 @@ import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
 import org.bouncycastle.crypto.Digest;
-import org.bouncycastle.crypto.InvalidCipherTextException;
-import org.bouncycastle.crypto.agreement.ECDHBasicAgreement;
 import org.bouncycastle.crypto.digests.SHA1Digest;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.digests.SHA384Digest;
 import org.bouncycastle.crypto.digests.SHA512Digest;
-import org.bouncycastle.crypto.encodings.OAEPEncoding;
-import org.bouncycastle.crypto.engines.AESEngine;
-import org.bouncycastle.crypto.engines.RFC3394WrapEngine;
-import org.bouncycastle.crypto.engines.RSABlindedEngine;
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
-import org.bouncycastle.crypto.kems.MLKEMExtractor;
-import org.bouncycastle.crypto.modes.CBCBlockCipher;
-import org.bouncycastle.crypto.modes.GCMBlockCipher;
-import org.bouncycastle.crypto.params.AEADParameters;
 import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.ECNamedDomainParameters;
 import org.bouncycastle.crypto.params.ECPrivateKeyParameters;
-import org.bouncycastle.crypto.params.ECPublicKeyParameters;
-import org.bouncycastle.crypto.params.HKDFParameters;
-import org.bouncycastle.crypto.params.KeyParameter;
-import org.bouncycastle.crypto.params.MLKEMParameters;
 import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters;
-import org.bouncycastle.crypto.params.ParametersWithIV;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -58,6 +45,12 @@ import org.w3c.dom.Node;
  *   <li>Every failure of the cryptography itself (wrong key, a tag or padding that does not check,
  *       a ciphertext of the wrong length) is the one message {@link #FAILED}.</li>
  * </ul>
+ *
+ * <p>This class is the policy and checks every algorithm, parameter and key type first. The
+ * cryptography is Apache Santuario's {@code XMLCipher} for RSA-OAEP, ECDH-ES with ConcatKDF and
+ * AES key wrap, AES-GCM and AES-CBC ({@code crypto.SantuarioXmlProvider}), and this library's
+ * own code for ML-KEM with HKDF ({@code crypto.IyaXmlProvider}); {@code crypto.AlgorithmTable}
+ * routes each method.
  */
 public final class XmlEncryption {
     /** The one message for every cryptographic failure, so that no failure tells one cause from another. */
@@ -93,6 +86,7 @@ public final class XmlEncryption {
     private static final Map<String, String> MGFS = Map.of(
         XENC11 + "mgf1sha1", "SHA-1", XENC11 + "mgf1sha256", "SHA-256",
         XENC11 + "mgf1sha384", "SHA-384", XENC11 + "mgf1sha512", "SHA-512");
+    // The HKDF PRFs accepted with ML-KEM (crypto.IyaXmlProvider runs it).
     private static final Map<String, String> PRFS = Map.of(
         "http://www.w3.org/2001/04/xmldsig-more#hmac-sha256", "SHA-256",
         "http://www.w3.org/2001/04/xmldsig-more#hmac-sha384", "SHA-384",
@@ -123,6 +117,7 @@ public final class XmlEncryption {
     public static final class DecryptionKey {
         private final AsymmetricKeyParameter key;
         private final String type;
+        private final PrivateKey jdk;
 
         private DecryptionKey(AsymmetricKeyParameter key) {
             this.key = key;
@@ -141,6 +136,16 @@ public final class XmlEncryption {
             } else {
                 throw new SamlError("config", "the decryption key is " + key.getClass().getSimpleName().replace("PrivateKeyParameters", "")
                     + "; an RSA, EC (P-256/P-384/P-521) or ML-KEM key decrypts");
+            }
+            jdk = type.equals("RSA") || type.equals("EC") ? jdkKey(key, type) : null;
+        }
+
+        private static PrivateKey jdkKey(AsymmetricKeyParameter key, String type) {
+            try {
+                return KeyFactory.getInstance(type).generatePrivate(new PKCS8EncodedKeySpec(SpKey.pkcs8(key)));
+            } catch (Exception err) {
+                Caught.error(err);
+                throw new SamlError("config", "the decryption key cannot be read: " + err.getMessage(), err);
             }
         }
 
@@ -202,21 +207,28 @@ public final class XmlEncryption {
         }
         List<Element> encryptedKeys = descendants(encrypted, XENC, "EncryptedKey");
         if (encryptedKeys.isEmpty()) fail("<" + encrypted.getLocalName() + "> carries no EncryptedKey");
-        byte[] blob = base64(text(child(child(data, XENC, "CipherData"), XENC, "CipherValue")));
-        byte[] contentKey = contentKey(encryptedKeys.get(0), key, alg, cipher.keyLength);
-        try {
-            byte[] plain = cipher.gcm ? gcm(contentKey, blob) : cbc(contentKey, blob);
-            return new String(plain, StandardCharsets.UTF_8);
-        } catch (Exception err) {
-            Caught.warn(err);
-            throw new SamlError("decryption", FAILED, err);
+        byte[] blob = cipherValue(data);
+        // The lengths the ciphers need; anything else is the one error, before any cryptography.
+        if (cipher.gcm ? blob.length < 12 + 16 : blob.length < 32 || blob.length % 16 != 0) {
+            throw new SamlError("decryption", FAILED);
         }
+        byte[] contentKey = contentKey(encryptedKeys.get(0), key, alg, cipher.keyLength);
+        XmlProvider provider = AlgorithmTable.xml(AlgorithmTable.Kind.XML_CONTENT_CIPHER, alg);
+        byte[] plain = crypto(() -> provider.decryptContent(data, alg, contentKey));
+        return new String(plain, StandardCharsets.UTF_8);
+    }
+
+    /** A CipherValue's octets; a CipherReference is never followed, and its absence is the one error. */
+    private static byte[] cipherValue(Element owner) {
+        Element cipherData = child(owner, XENC, "CipherData");
+        Element value = child(cipherData, XENC, "CipherValue");
+        if (value == null || child(cipherData, XENC, "CipherReference") != null) throw new SamlError("decryption", FAILED);
+        return base64(text(value));
     }
 
     private static byte[] contentKey(Element encryptedKey, DecryptionKey key, String contentAlg, int keyLength) {
         Element method = child(encryptedKey, XENC, "EncryptionMethod");
         String alg = algorithm(method);
-        byte[] cipherValue = base64(text(child(child(encryptedKey, XENC, "CipherData"), XENC, "CipherValue")));
         byte[] out;
         if (RSA_OAEP_MGF1P.equals(alg) || RSA_OAEP.equals(alg)) {
             needs(key, "RSA", alg);
@@ -231,25 +243,16 @@ public final class XmlEncryption {
                 }
             }
             Element params = child(method, XENC, "OAEPparams");
-            byte[] label = params == null ? new byte[0] : base64(text(params));
-            String mgfHash = mgf;
-            out = crypto(() -> {
-                OAEPEncoding oaep = new OAEPEncoding(new RSABlindedEngine(), digest(digest), digest(mgfHash), label);
-                oaep.init(false, key.key);
-                return oaep.processBlock(cipherValue, 0, cipherValue.length);
-            });
+            if (params != null) base64(text(params));
+            out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEY_TRANSPORT, alg, alg, contentAlg, keyLength, key);
         } else if (WRAPS.containsKey(alg)) {
             Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
             if (agreement == null || !ECDH_ES.equals(algorithm(agreement))) {
                 fail("the content key is wrapped with " + alg + " and no ECDH-ES AgreementMethod; nothing else derives the wrapping key");
             }
             needs(key, "EC", ECDH_ES);
-            byte[] kek = ecdhEs(agreement, (ECPrivateKeyParameters) key.key, alg, WRAPS.get(alg));
-            out = crypto(() -> {
-                RFC3394WrapEngine wrap = new RFC3394WrapEngine(AESEngine.newInstance());
-                wrap.init(false, new KeyParameter(kek));
-                return wrap.unwrap(cipherValue, 0, cipherValue.length);
-            });
+            checkEcdhEs(agreement, (ECPrivateKeyParameters) key.key);
+            out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEY_AGREEMENT, ECDH_ES, alg, contentAlg, keyLength, key);
         } else if (KEY_METHODS.get("ML-KEM-512").contains(alg) || KEY_METHODS.get("ML-KEM-768").contains(alg) || KEY_METHODS.get("ML-KEM-1024").contains(alg)) {
             String kem = "ML-KEM-" + alg.substring(alg.lastIndexOf('-') + 1);
             needs(key, kem, alg);
@@ -262,23 +265,26 @@ public final class XmlEncryption {
             byte[] info = base64(text(child(params, DSIG_MORE_2021, "Info")));
             byte[] expected = (alg + "|" + contentAlg).getBytes(StandardCharsets.US_ASCII);
             if (!Arrays.equals(info, expected)) fail("the HKDF Info is not \"<kem URI>|<content cipher URI>\"");
-            MLKEMPrivateKeyParameters dk = (MLKEMPrivateKeyParameters) key.key;
-            int ciphertextLength = kemCiphertextLength(dk.getParameters());
-            out = crypto(() -> {
-                if (cipherValue.length != ciphertextLength) throw new IllegalArgumentException("ML-KEM ciphertext length");
-                byte[] secret = new MLKEMExtractor(dk).extractSecret(cipherValue);
-                HKDFBytesGenerator hkdf = new HKDFBytesGenerator(digest(prf));
-                hkdf.init(new HKDFParameters(secret, null, info));
-                byte[] derived = new byte[keyLength];
-                hkdf.generateBytes(derived, 0, keyLength);
-                return derived;
-            });
+            out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEM, alg, alg, contentAlg, keyLength, key);
         } else {
             fail("the content key is protected with " + named(alg) + ", which is not supported (RSA-OAEP, ECDH-ES with AES key wrap, ML-KEM)");
             return new byte[0];
         }
         if (out.length != keyLength) throw new SamlError("decryption", FAILED);
         return out;
+    }
+
+    /**
+     * The content key, from the provider the algorithm table names for the key method.
+     *
+     * @param routeKind the table row that decides: the key transport, the key agreement, or the KEM
+     */
+    private static byte[] unwrap(Element encryptedKey, AlgorithmTable.Kind routeKind, String routeName, String alg,
+                                 String contentAlg, int keyLength, DecryptionKey key) {
+        cipherValue(encryptedKey);
+        XmlProvider provider = AlgorithmTable.xml(routeKind, routeName);
+        if (provider == null) fail("the content key is protected with " + named(alg) + ", which is not supported");
+        return crypto(() -> provider.contentKey(encryptedKey, alg, contentAlg, keyLength, key.jdk, key.key));
     }
 
     private static int keyLengthOf(Element params) {
@@ -290,16 +296,19 @@ public final class XmlEncryption {
         }
     }
 
-    /** ECDH-ES with ConcatKDF (XML Encryption 1.1 sections 5.6.2 and 5.4.1): the key-encryption key. */
-    private static byte[] ecdhEs(Element agreement, ECPrivateKeyParameters key, String wrapAlg, int length) {
+    /**
+     * Checks ECDH-ES with ConcatKDF (XML Encryption 1.1 sections 5.6.2 and 5.4.1) before Santuario
+     * derives the key-encryption key: ConcatKDF with SHA-256/384/512, whole-octet bit strings,
+     * and an originator ECKeyValue that is a point on the decryption key's curve.
+     */
+    private static void checkEcdhEs(Element agreement, ECPrivateKeyParameters key) {
         Element kdf = child(agreement, XENC11, "KeyDerivationMethod");
         if (kdf == null || !CONCAT_KDF.equals(algorithm(kdf))) fail("the ECDH-ES key derivation must be " + CONCAT_KDF);
         Element params = child(kdf, XENC11, "ConcatKDFParams");
         if (params == null) fail("the ConcatKDF has no ConcatKDFParams");
         String digest = DIGESTS.getOrDefault(algorithm(child(params, DS, "DigestMethod")), "");
         if (digest.isEmpty() || "SHA-1".equals(digest)) fail("the ConcatKDF digest " + named(algorithm(child(params, DS, "DigestMethod"))) + " is not supported (SHA-256/384/512)");
-        byte[] otherInfo = concat(bitString(params, "AlgorithmID"), bitString(params, "PartyUInfo"), bitString(params, "PartyVInfo"),
-            bitString(params, "SuppPubInfo"), bitString(params, "SuppPrivInfo"));
+        for (String name : List.of("AlgorithmID", "PartyUInfo", "PartyVInfo", "SuppPubInfo", "SuppPrivInfo")) bitString(params, name);
         Element value = descendant(child(agreement, XENC, "OriginatorKeyInfo"), DSIG11, "ECKeyValue");
         if (value == null) fail("the AgreementMethod has no originator ECKeyValue");
         Element curve = child(value, DSIG11, "NamedCurve");
@@ -307,24 +316,8 @@ public final class XmlEncryption {
         ECNamedDomainParameters domain = (ECNamedDomainParameters) key.getParameters();
         if (oid == null || !oid.equals(domain.getName())) fail("the originator key is not on the decryption key's curve");
         byte[] point = base64(text(child(value, DSIG11, "PublicKey")));
-        return crypto(() -> {
-            ECPublicKeyParameters originator = new ECPublicKeyParameters(domain.getCurve().decodePoint(point), domain);
-            ECDHBasicAgreement ecdh = new ECDHBasicAgreement();
-            ecdh.init(key);
-            BigInteger shared = ecdh.calculateAgreement(originator);
-            byte[] z = SpKey.fixed(shared, (domain.getCurve().getFieldSize() + 7) / 8);
-            Digest hash = digest(digest);
-            byte[] out = new byte[length];
-            byte[] block = new byte[hash.getDigestSize()];
-            for (int counter = 1, offset = 0; offset < length; counter++, offset += block.length) {
-                hash.update(new byte[] {(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8), (byte) counter}, 0, 4);
-                hash.update(z, 0, z.length);
-                hash.update(otherInfo, 0, otherInfo.length);
-                hash.doFinal(block, 0);
-                System.arraycopy(block, 0, out, offset, Math.min(block.length, length - offset));
-            }
-            return out;
-        });
+        // Throws, as the one error, when the point is not on the curve.
+        crypto(() -> domain.getCurve().decodePoint(point).getEncoded(false));
     }
 
     /** A ConcatKDFParams attribute: hex, whose first octet counts the padding bits (it must be 0). */
@@ -339,31 +332,6 @@ public final class XmlEncryption {
             fail("ConcatKDFParams " + name + " is not hex");
             return new byte[0];
         }
-    }
-
-    private static byte[] gcm(byte[] key, byte[] blob) throws InvalidCipherTextException {
-        if (blob.length < 12 + 16) throw new IllegalArgumentException("GCM ciphertext too short");
-        GCMBlockCipher gcm = (GCMBlockCipher) GCMBlockCipher.newInstance(AESEngine.newInstance());
-        gcm.init(false, new AEADParameters(new KeyParameter(key), 128, Arrays.copyOf(blob, 12)));
-        byte[] out = new byte[gcm.getOutputSize(blob.length - 12)];
-        int n = gcm.processBytes(blob, 12, blob.length - 12, out, 0);
-        n += gcm.doFinal(out, n);
-        return Arrays.copyOf(out, n);
-    }
-
-    /**
-     * AES-CBC. XML Encryption section 5.2 defines only the last octet of the padding (its count);
-     * the other padding octets are arbitrary and are not checked.
-     */
-    private static byte[] cbc(byte[] key, byte[] blob) {
-        if (blob.length < 32 || blob.length % 16 != 0) throw new IllegalArgumentException("CBC length");
-        org.bouncycastle.crypto.BlockCipher cbc = CBCBlockCipher.newInstance(AESEngine.newInstance());
-        cbc.init(false, new ParametersWithIV(new KeyParameter(key), blob, 0, 16));
-        byte[] plain = new byte[blob.length - 16];
-        for (int offset = 0; offset < plain.length; offset += 16) cbc.processBlock(blob, 16 + offset, plain, offset);
-        int pad = plain[plain.length - 1] & 0xff;
-        if (pad < 1 || pad > 16) throw new IllegalArgumentException("CBC padding");
-        return Arrays.copyOf(plain, plain.length - pad);
     }
 
     private interface Step {
@@ -385,12 +353,6 @@ public final class XmlEncryption {
         }
     }
 
-    private static int kemCiphertextLength(MLKEMParameters parameters) {
-        if (parameters == MLKEMParameters.ml_kem_512) return 768;
-        if (parameters == MLKEMParameters.ml_kem_768) return 1088;
-        return 1568;
-    }
-
     static Digest digest(String name) {
         return switch (name) {
             case "SHA-1" -> new SHA1Digest();
@@ -398,18 +360,6 @@ public final class XmlEncryption {
             case "SHA-384" -> new SHA384Digest();
             default -> new SHA512Digest();
         };
-    }
-
-    private static byte[] concat(byte[]... parts) {
-        int length = 0;
-        for (byte[] part : parts) length += part.length;
-        byte[] out = new byte[length];
-        int offset = 0;
-        for (byte[] part : parts) {
-            System.arraycopy(part, 0, out, offset, part.length);
-            offset += part.length;
-        }
-        return out;
     }
 
     private static Element child(Element parent, String ns, String local) {

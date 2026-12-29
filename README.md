@@ -143,7 +143,7 @@ Not shared, or set up before sharing:
 docker build --target test .
 ```
 
-The suite runs in a container. The tests sign, encrypt, and decrypt with the JDK and Apache Santuario exclusive canonicalization. Security Event Tokens are verified by `JwsAlgorithms` ([Signature algorithms](docs/algorithms.md#signature-algorithms)); Nimbus JOSE only parses JSON. They include a stub identity provider and a stub transmitter. The stub tests do not start iya-sts. Java 17.
+The suite runs in a container. The tests sign, encrypt, and decrypt with the JDK, Apache Santuario and Bouncy Castle. Security Event Tokens are parsed and verified by Nimbus JOSE+JWT, and XML signatures and encryption by Apache Santuario; the post-quantum algorithms neither has released yet run on this library's own code behind the same interfaces ([Signature algorithms](docs/algorithms.md#signature-algorithms), the Provider column). They include a stub identity provider and a stub transmitter. The stub tests do not start iya-sts. Java 17.
 
 The suite includes `TrustChainTest`, which runs the install script's trust-chain code (Python and the openssl CLI, installed in the `test` stage) against an HTTPS stub on a four-certificate chain, and checks the library trusts the stub through the file it wrote, trusts a reissued leaf from the same CA, and refuses a forged leaf followed by the real CA certificates and the right chain under the wrong host name.
 

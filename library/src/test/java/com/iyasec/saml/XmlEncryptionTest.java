@@ -182,4 +182,28 @@ class XmlEncryptionTest {
         assertEquals("ML-KEM-768", key.type());
         assertTrue(new String(xml.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8).contains(XmlEncryption.HKDF));
     }
+
+    /** A CipherReference is never followed: the content and the key must be a CipherValue. */
+    @Test
+    void aCipherReferenceIsRefusedWithTheOneError() throws Exception {
+        String xenc = "http://www.w3.org/2001/04/xmlenc#";
+        for (Map<String, Object> vector : vectors()) {
+            XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+            for (String owner : List.of("EncryptedData", "EncryptedKey")) {
+                Element encrypted = element(String.valueOf(vector.get("encrypted_xml")));
+                Element cipherData = null;
+                for (org.w3c.dom.Node node = encrypted.getElementsByTagNameNS(xenc, owner).item(0).getFirstChild(); node != null; node = node.getNextSibling()) {
+                    if (node instanceof Element child && "CipherData".equals(child.getLocalName())) cipherData = child;
+                }
+                Element value = (Element) cipherData.getElementsByTagNameNS(xenc, "CipherValue").item(0);
+                Element reference = cipherData.getOwnerDocument().createElementNS(xenc, "xenc:CipherReference");
+                reference.setAttribute("URI", "#elsewhere");
+                cipherData.replaceChild(reference, value);
+                Element changed = encrypted;
+                SamlError refused = assertThrows(SamlError.class, () -> XmlEncryption.decryptElement(changed, key, false),
+                    vector.get("file") + " " + owner);
+                assertEquals(XmlEncryption.FAILED, refused.getMessage(), vector.get("file") + " " + owner);
+            }
+        }
+    }
 }

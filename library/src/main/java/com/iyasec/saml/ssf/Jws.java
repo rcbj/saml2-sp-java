@@ -6,13 +6,24 @@ import com.iyasec.saml.Caught;
 import com.iyasec.saml.Json;
 import com.iyasec.saml.JwsAlgorithms;
 import com.iyasec.saml.SamlError;
+import com.iyasec.saml.crypto.Base64Url;
+import com.nimbusds.jose.JWSObject;
+import com.nimbusds.jose.JWSVerifier;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Verifying a Security Event Token (a compact JWS) against the transmitter's published keys. */
+/**
+ * Verifying a Security Event Token (a compact JWS) against the transmitter's published keys.
+ *
+ * <p>The policy is here: the algorithm allow-list, no {@code none} and no HMAC, no {@code crit},
+ * and the key chosen from the JWKS by {@code kid} and its fit, never from the token. Nimbus
+ * JOSE+JWT parses the JWS and drives the verification ({@code JWSObject.verify}) with the
+ * verifier {@link JwsAlgorithms#verifier} imports, whichever provider the algorithm table
+ * names. Nimbus's {@code JWKSet} and key selector are not used: Nimbus 10.11 cannot parse an
+ * {@code AKP} key (RFC 9964), so a JWKS holding one would be refused whole.
+ */
 public final class Jws {
     /** Every algorithm a Security Event Token may be signed with (JwsAlgorithms.ASYMMETRIC). */
     public static final List<String> SUPPORTED = JwsAlgorithms.ASYMMETRIC;
@@ -44,10 +55,22 @@ public final class Jws {
         if (candidates.isEmpty()) {
             throw new SamlError("signature", "the transmitter publishes no " + kty + " signing key" + (kid == null ? "" : " with kid " + kid));
         }
-        byte[] signature = b64(parts[2], "signature");
-        byte[] input = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
+        b64(parts[2], "signature");
+        JWSObject jws;
+        try {
+            jws = JWSObject.parse(token);
+        } catch (java.text.ParseException err) {
+            Caught.error(err);
+            throw new SamlError("signature", "the SET is not a compact JWS", err);
+        }
         for (Map<String, Object> jwk : candidates) {
-            if (JwsAlgorithms.verify(jwk, alg, input, signature)) return new Verified(header, payload);
+            JWSVerifier verifier = JwsAlgorithms.verifier(jwk, alg);
+            if (verifier == null) continue;
+            try {
+                if (jws.verify(verifier)) return new Verified(header, payload);
+            } catch (Exception err) {
+                Caught.warn(err);
+            }
         }
         throw new SamlError("signature", "the SET's signature does not verify against the transmitter's keys");
     }
@@ -68,9 +91,9 @@ public final class Jws {
     }
 
     private static byte[] b64(String value, String what) {
-        if (!value.matches("[A-Za-z0-9_-]*")) throw new SamlError("signature", "the SET's " + what + " is not base64url");
+        // base64url segments are decoded strictly (crypto.Base64Url).
         try {
-            return Base64.getUrlDecoder().decode(value);
+            return Base64Url.decode(value);
         } catch (Exception err) {
             Caught.error(err);
             throw new SamlError("signature", "the SET's " + what + " is not base64url", err);

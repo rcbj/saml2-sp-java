@@ -19,6 +19,8 @@ COPY demo/src demo/src
 COPY demo/public demo/public
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
+# AlgorithmTableTest checks the Provider column of the algorithms page against the table.
+COPY docs/algorithms.md docs/algorithms.md
 RUN mvn -B test
 
 FROM maven:3.10.0-eclipse-temurin-27 AS build
