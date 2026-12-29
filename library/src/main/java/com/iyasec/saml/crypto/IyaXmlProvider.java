@@ -141,6 +141,25 @@ public final class IyaXmlProvider implements XmlProvider {
         }
     }
 
+    /**
+     * Fails unless Santuario's implementation of the SignatureMethod is this library's.
+     *
+     * @throws IllegalStateException when another implementation is registered for the URI
+     */
+    static void ours(String uri) {
+        String provider;
+        try {
+            provider = new SignatureAlgorithm(SantuarioXmlProvider.emptyDocument(), uri).getJCEProviderName();
+        } catch (Exception err) {
+            Caught.error(err);
+            throw new IllegalStateException("the SignatureMethod " + uri + " has no usable implementation", err);
+        }
+        if (!SPI_PROVIDER_NAME.equals(provider)) {
+            throw new IllegalStateException("the SignatureMethod " + uri + " is registered with Santuario by another component ("
+                + provider + "); this library does not use it");
+        }
+    }
+
     /** How deep the current thread is inside a call of this library that may use the SPIs. */
     private static final ThreadLocal<int[]> ACTIVE = ThreadLocal.withInitial(() -> new int[1]);
 
