@@ -4,7 +4,9 @@ package com.iyasec.saml;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Remembers which assertions have been accepted, so none is accepted twice.
@@ -20,12 +22,14 @@ import java.util.Arrays;
  * in this process or, over a shared store that implements it atomically,
  * in several.
  *
- * <p>The value is sealed ({@link CacheSeal}) when a provider is configured.
- * A value this cache cannot read as one it wrote (one that does not open,
- * one under a kid the provider lacks, one that does not parse) counts as
- * recorded until the end of time: the assertion is refused and the value is
- * never overwritten, so a corrupt or foreign value can only refuse, never
- * admit. An exception from the provider refuses the assertion too. See
+ * <p>A value is its expiry in plaintext and, when a provider is configured,
+ * a {@link CacheSeal} envelope whose additional authenticated data binds
+ * that expiry. Checking fails closed: a value whose envelope does not open
+ * (a changed byte, a kid the provider lacks) still records its assertion
+ * until its plaintext expiry, a value with no readable expiry records it
+ * forever, and an exception from the provider refuses the assertion. The
+ * sweep at the bound reads only the plaintext expiry, so values sealed under
+ * a key since dropped are freed once they expire. See
  * docs/token-cache.md.
  */
 public final class MemoryReplayCache {
@@ -34,6 +38,7 @@ public final class MemoryReplayCache {
     private final CacheStore store;
     private final CacheKeyProvider keys;
     private final int max;
+    private static final long NONE = -1;
 
     /** An in-memory cache of at most 10,000 live assertions, keyed under a random per-process key. */
     public MemoryReplayCache() { this(10_000); }
@@ -74,7 +79,7 @@ public final class MemoryReplayCache {
      */
     public boolean checkAndRecord(String assertionId, Instant expiresAt) {
         String slot = CacheSeal.slot(keys, NAMESPACE, assertionId);
-        String value = write(slot, Long.toString(expiresAt.toEpochMilli()));
+        String value = write(slot, expiresAt.toEpochMilli());
         while (true) {
             long now = Instant.now().toEpochMilli();
             String held = store.get(NAMESPACE, slot);
@@ -89,18 +94,41 @@ public final class MemoryReplayCache {
         }
     }
 
+    /**
+     * Drops every value whose plaintext expiry has passed, which needs no
+     * key, so values sealed under a key since dropped are still freed. If the
+     * bound is still reached, values with no readable expiry at all (not
+     * written by this cache) go next, oldest first where the store keeps an
+     * order. A value that is still live is never dropped.
+     */
     private void sweep(long now) {
+        List<String> foreign = new ArrayList<>();
         for (String slot : store.slots(NAMESPACE)) {
             String held = store.get(NAMESPACE, slot);
-            if (held != null && until(slot, held) <= now) store.compareAndSet(NAMESPACE, slot, held, null);
+            if (held == null) continue;
+            long expiry = prefix(held);
+            if (expiry == NONE) foreign.add(slot);
+            else if (expiry <= now) store.compareAndSet(NAMESPACE, slot, held, null);
+        }
+        for (String slot : foreign) {
+            if (store.size(NAMESPACE) < max) return;
+            String held = store.get(NAMESPACE, slot);
+            if (held != null && prefix(held) == NONE) store.compareAndSet(NAMESPACE, slot, held, null);
         }
     }
 
-    private String write(String slot, String expiry) {
-        if (keys == null) return expiry;
-        byte[] plain = expiry.getBytes(StandardCharsets.UTF_8);
+    /**
+     * {@code <expiry>} without a provider; {@code <expiry>.<envelope>} with
+     * one, the expiry also bound into the envelope's additional authenticated
+     * data (as part of its slot element), so the sweep reads it without a key
+     * and a changed prefix does not open.
+     */
+    private String write(String slot, long expiry) {
+        String text = Long.toString(expiry);
+        if (keys == null) return text;
+        byte[] plain = text.getBytes(StandardCharsets.UTF_8);
         try {
-            return CacheSeal.seal(keys, NAMESPACE, slot, plain);
+            return text + "." + CacheSeal.seal(keys, NAMESPACE, bound(slot, text), plain);
         } catch (RuntimeException err) {
             Caught.error(err);
             throw new SamlError("replay", "the replay cache's key provider failed; the assertion is refused", err);
@@ -109,34 +137,52 @@ public final class MemoryReplayCache {
         }
     }
 
-    /**
-     * Until when {@code held} records its assertion. Anything this cache
-     * cannot read as a value it wrote is {@link Long#MAX_VALUE}: recorded, so
-     * refused, and never swept or replaced.
-     */
-    private long until(String slot, String held) {
-        String text = held;
-        if (keys != null) {
-            CacheSeal.Opened opened;
-            try {
-                opened = CacheSeal.open(keys, NAMESPACE, slot, held);
-            } catch (RuntimeException err) {
-                Caught.error(err);
-                throw new SamlError("replay", "the replay cache's key provider failed; the assertion is refused", err);
-            }
-            if (opened.status() != CacheSeal.Opened.Status.OPENED) return Long.MAX_VALUE;
-            byte[] plain = opened.plaintext();
-            text = new String(plain, StandardCharsets.UTF_8);
-            Arrays.fill(plain, (byte) 0);
+    private static String bound(String slot, String expiry) {
+        return slot + "." + expiry;
+    }
+
+    /** The plaintext expiry at the front of a value, or {@link #NONE}. */
+    private static long prefix(String held) {
+        int dot = held.indexOf('.');
+        String head = dot < 0 ? held : held.substring(0, dot);
+        if (head.isEmpty() || head.length() > 19) return NONE;
+        for (int i = 0; i < head.length(); i++) {
+            if (head.charAt(i) < '0' || head.charAt(i) > '9') return NONE;
         }
         try {
-            return Long.parseLong(text);
+            return Long.parseLong(head);
         } catch (NumberFormatException err) {
-            // Not a value this cache wrote: it counts as recorded, so the
-            // assertion is refused rather than the value overwritten.
+            // Too large for a long: not a value this cache wrote.
             Caught.warn(err);
-            return Long.MAX_VALUE;
+            return NONE;
         }
+    }
+
+    /**
+     * Until when {@code held} records its assertion, failing closed. A value
+     * with no readable expiry counts as recorded forever (the sweep frees it
+     * only to make room). A value whose envelope does not open, names a kid
+     * this provider lacks, or is missing counts as recorded until its
+     * plaintext expiry. A provider error refuses the assertion.
+     */
+    private long until(String slot, String held) {
+        long expiry = prefix(held);
+        if (expiry == NONE) return Long.MAX_VALUE;
+        if (keys == null) return expiry;
+        int dot = held.indexOf('.');
+        if (dot < 0) return expiry;
+        String text = held.substring(0, dot);
+        CacheSeal.Opened opened;
+        try {
+            opened = CacheSeal.open(keys, NAMESPACE, bound(slot, text), held.substring(dot + 1));
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            throw new SamlError("replay", "the replay cache's key provider failed; the assertion is refused", err);
+        }
+        if (opened.status() == CacheSeal.Opened.Status.OPENED) Arrays.fill(opened.plaintext(), (byte) 0);
+        // Opened or not, the value records its assertion until the expiry it
+        // carries: an unreadable value can only refuse, never admit early.
+        return expiry;
     }
 
     @Override

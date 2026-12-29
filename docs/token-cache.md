@@ -64,7 +64,7 @@ the application has to handle.
 
 | Namespace | Slot of | Holds | Sealed |
 |---|---|---|---|
-| `saml-replay` | the identity provider's entityID, a space and the assertion ID | the time until which it must be remembered (epoch ms) | yes, when a provider is configured (always for the built-in store) |
+| `saml-replay` | the identity provider's entityID, a space and the assertion ID | `<expiry ms>` without a provider; `<expiry ms>.<envelope>` with one, the expiry also bound into the envelope's AAD | the envelope, when a provider is configured (always for the built-in store); the expiry stays readable |
 | `saml-session` | the local session id | the local id, person, address, identity-provider `SessionIndex`, `expiresAt`, `createdAt`, `lastUsedAt` | yes |
 | `saml-session-person`, `saml-session-email`, `saml-session-idp` | the person, the lower-cased address, the `SessionIndex` | the list of session slots | yes |
 
@@ -143,11 +143,17 @@ At the size bound a new session evicts the oldest session slots through
 only the entry it evicts. A store whose `oldest` returns null (the default)
 keeps no order and is not evicted by the index; bound it in the store.
 
-**The replay cache fails closed.** A value it cannot read as one it wrote
-(one that does not open, one under a kid the provider lacks, one that does not
-parse) counts as recorded: the assertion is refused and the value is never
-overwritten or swept. An exception from the provider refuses the assertion
-with `SamlError`.
+**The replay cache fails closed, and still frees space without a key.** A
+value carries its expiry in plaintext in front of the envelope, and the
+envelope's additional authenticated data binds that expiry. A value whose
+envelope does not open (a kid the provider no longer holds, a changed byte or
+prefix) still records its assertion until its plaintext expiry; a value with
+no readable expiry records it until it is evicted; an exception from the
+provider refuses the assertion with `SamlError`. At the size bound the sweep
+reads only the plaintext expiries, so values sealed under a key since dropped
+are freed once they expire, and values with no readable expiry go next. A
+value that is still live is never dropped, so a replay inside its window is
+always refused.
 
 The replay cache's entries keep the assertion's own lifetime (its
 `NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion

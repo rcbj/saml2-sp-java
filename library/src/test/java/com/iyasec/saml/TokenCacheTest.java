@@ -357,8 +357,13 @@ class TokenCacheTest {
         assertTrue(behind.checkAndRecord("idp _corrupt", later), "a corrupt value refuses");
         assertEquals("not a value this cache wrote", store.get("saml-replay", corrupt), "and is not overwritten");
         String bare = CacheSeal.slot(behindKeys, "saml-replay", "idp _bare");
-        store.put("saml-replay", bare, "0");
-        assertTrue(behind.checkAndRecord("idp _bare", later), "an unsealed expiry under a configured key refuses");
+        store.put("saml-replay", bare, Long.toString(later.toEpochMilli()));
+        assertTrue(behind.checkAndRecord("idp _bare", later), "an unsealed expiry under a configured key refuses until it passes");
+        String forged = CacheSeal.slot(behindKeys, "saml-replay", "idp _forged");
+        assertFalse(behind.checkAndRecord("idp _forged", later));
+        String sealed = store.get("saml-replay", forged);
+        store.put("saml-replay", forged, "1" + sealed.substring(sealed.indexOf('.')));
+        assertFalse(behind.checkAndRecord("idp _forged", later), "a changed prefix does not open; the value counts only until it");
         assertFalse(rotated.checkAndRecord("idp _new", later));
         assertTrue(behind.checkAndRecord("idp _new", later), "a value under a kid this process lacks refuses");
         assertTrue(rotated.checkAndRecord("idp _new", later));
@@ -383,6 +388,29 @@ class TokenCacheTest {
         assertTrue(unsealed.checkAndRecord("idp _x", later), "without a key, a value that does not parse refuses too");
         assertFalse(unsealed.checkAndRecord("idp _y", later));
         assertTrue(unsealed.checkAndRecord("idp _y", later));
+    }
+
+    @Test
+    void valuesUnderADroppedKeyAreSweptOnceTheyExpire() throws InterruptedException {
+        Map<String, byte[]> all = Map.of("k1", key(), "k2", key());
+        byte[] index = key();
+        CacheStore store = new MemoryCacheStore();
+        MemoryReplayCache before = new MemoryReplayCache(store, rotation(all, index, "k1", "k1"), 4);
+        Instant soon = Instant.now().plusMillis(150);
+        for (String id : List.of("idp _s1", "idp _s2", "idp _s3")) assertFalse(before.checkAndRecord(id, soon));
+        store.put("saml-replay", "foreign-slot", "not a value this cache wrote");
+        MemoryReplayCache after = new MemoryReplayCache(store, rotation(all, index, "k2", "k2"), 4);
+        assertTrue(after.checkAndRecord("idp _s1", Instant.now().plusSeconds(300)), "inside its window, still refused without the key");
+        Thread.sleep(250);
+        Instant later = Instant.now().plusSeconds(300);
+        assertFalse(after.checkAndRecord("idp _n1", later), "the sweep freed the expired values it cannot open");
+        assertTrue(store.size("saml-replay") <= 4);
+        assertFalse(after.checkAndRecord("idp _n2", later));
+        assertFalse(after.checkAndRecord("idp _n3", later));
+        assertFalse(after.checkAndRecord("idp _n4", later), "and the foreign value went to make room");
+        assertTrue(after.checkAndRecord("idp _n1", later), "a replay inside the window is refused");
+        assertTrue(after.checkAndRecord("idp _n4", later));
+        assertThrows(IllegalStateException.class, () -> after.checkAndRecord("idp _n5", later), "live values are never dropped");
     }
 
     @Test
