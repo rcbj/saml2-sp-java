@@ -47,10 +47,10 @@ import org.w3c.dom.Node;
  * </ul>
  *
  * <p>This class is the policy and checks every algorithm, parameter and key type first. The
- * cryptography is Apache Santuario's {@code XMLCipher} for RSA-OAEP, ECDH-ES with ConcatKDF and
- * AES key wrap, AES-GCM and AES-CBC ({@code crypto.SantuarioXmlProvider}), and this library's
- * own code for ML-KEM with HKDF ({@code crypto.IyaXmlProvider}); {@code crypto.AlgorithmTable}
- * routes each method.
+ * cryptography is Apache Santuario's {@code XMLCipher} for RSA-OAEP, AES-GCM and AES-CBC
+ * ({@code crypto.SantuarioXmlProvider}), and this library's own code for ML-KEM with HKDF and for
+ * ECDH-ES with ConcatKDF and AES key wrap ({@code crypto.IyaXmlProvider}: Santuario 4.0.4 refuses
+ * the empty ConcatKDFParams bit string iya-sts sends); {@code crypto.AlgorithmTable} routes each.
  */
 public final class XmlEncryption {
     /** The one message for every cryptographic failure, so that no failure tells one cause from another. */

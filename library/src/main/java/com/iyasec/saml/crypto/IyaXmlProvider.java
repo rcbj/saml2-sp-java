@@ -4,6 +4,8 @@ package com.iyasec.saml.crypto;
 
 import com.iyasec.saml.Caught;
 import java.io.ByteArrayOutputStream;
+import java.math.BigInteger;
+import java.util.HexFormat;
 import java.security.Key;
 import java.security.PrivateKey;
 import java.security.PublicKey;
@@ -20,7 +22,14 @@ import org.bouncycastle.crypto.Digest;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.digests.SHA384Digest;
 import org.bouncycastle.crypto.digests.SHA512Digest;
+import org.bouncycastle.crypto.agreement.ECDHBasicAgreement;
+import org.bouncycastle.crypto.engines.AESEngine;
+import org.bouncycastle.crypto.engines.RFC3394WrapEngine;
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
+import org.bouncycastle.crypto.params.ECNamedDomainParameters;
+import org.bouncycastle.crypto.params.ECPrivateKeyParameters;
+import org.bouncycastle.crypto.params.ECPublicKeyParameters;
+import org.bouncycastle.crypto.params.KeyParameter;
 import org.bouncycastle.crypto.kems.MLKEMExtractor;
 import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.HKDFParameters;
@@ -47,6 +56,8 @@ import org.w3c.dom.Node;
  *       Santuario parses, canonicalizes and digests and only the signature primitive is here.
  *       Their signing and verification methods therefore go through Santuario too.</li>
  *   <li>ML-KEM-512/768/1024 key encapsulation with HKDF (the HKDF output is the content key).</li>
+ *   <li>ECDH-ES with ConcatKDF and AES key wrap: Santuario 4.0.4 has it, and refuses the empty
+ *       ConcatKDFParams bit string {@code "00"} that iya-sts sends.</li>
  * </ul>
  *
  * The primitives are Bouncy Castle's lightweight API; no security provider is registered.
@@ -71,6 +82,11 @@ public final class IyaXmlProvider implements XmlProvider {
     private static final String DSIG_MORE_2021 = "http://www.w3.org/2021/04/xmldsig-more#";
     private static final String XENC = "http://www.w3.org/2001/04/xmlenc#";
     private static final String XENC11 = "http://www.w3.org/2009/xmlenc11#";
+    private static final String DS = "http://www.w3.org/2000/09/xmldsig#";
+    private static final String DSIG11 = "http://www.w3.org/2009/xmldsig11#";
+    private static final Map<String, Integer> WRAPS = Map.of(XENC + "kw-aes128", 16, XENC + "kw-aes192", 24, XENC + "kw-aes256", 32);
+    private static final Map<String, String> DIGESTS = Map.of(
+        XENC + "sha256", "SHA-256", "http://www.w3.org/2001/04/xmldsig-more#sha384", "SHA-384", XENC + "sha512", "SHA-512");
 
     private IyaXmlProvider() {}
 
@@ -127,6 +143,7 @@ public final class IyaXmlProvider implements XmlProvider {
     @Override
     public byte[] contentKey(Element encryptedKey, String method, String contentCipher, int keyLength,
                              PrivateKey jdkKey, AsymmetricKeyParameter key) throws Exception {
+        if (WRAPS.containsKey(method)) return ecdhEsUnwrap(encryptedKey, method, (ECPrivateKeyParameters) key);
         if (!(key instanceof MLKEMPrivateKeyParameters dk)) throw new IllegalArgumentException("not an ML-KEM key");
         Element method0 = child(encryptedKey, XENC, "EncryptionMethod");
         Element params = child(child(method0, XENC11, "KeyDerivationMethod"), DSIG_MORE_2021, "HKDFParams");
@@ -143,6 +160,61 @@ public final class IyaXmlProvider implements XmlProvider {
         return derived;
     }
 
+    /**
+     * ECDH-ES (XML Encryption 1.1 section 5.6.2) with ConcatKDF (section 5.4.1), then AES key
+     * unwrap (RFC 3394). Santuario 4.0.4 refuses an empty ConcatKDFParams bit string written
+     * {@code "00"} (the padding octet alone), which iya-sts sends, so this stays here; the caller
+     * has checked every parameter and that the originator point is on the key's curve.
+     */
+    private static byte[] ecdhEsUnwrap(Element encryptedKey, String wrapMethod, ECPrivateKeyParameters key) throws Exception {
+        int length = WRAPS.get(wrapMethod);
+        Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
+        Element params = child(child(agreement, XENC11, "KeyDerivationMethod"), XENC11, "ConcatKDFParams");
+        Digest hash = digest(DIGESTS.get(algorithm(child(params, DS, "DigestMethod"))));
+        ByteArrayOutputStream otherInfo = new ByteArrayOutputStream();
+        for (String name : new String[] {"AlgorithmID", "PartyUInfo", "PartyVInfo", "SuppPubInfo", "SuppPrivInfo"}) {
+            String hex = params.getAttribute(name);
+            if (!hex.isEmpty()) otherInfo.writeBytes(HexFormat.of().parseHex(hex.substring(2)));
+        }
+        byte[] info = otherInfo.toByteArray();
+        Element value = descendant(child(agreement, XENC, "OriginatorKeyInfo"), DSIG11, "ECKeyValue");
+        byte[] point = decode(text(child(value, DSIG11, "PublicKey")));
+        ECNamedDomainParameters domain = (ECNamedDomainParameters) key.getParameters();
+        ECPublicKeyParameters originator = new ECPublicKeyParameters(domain.getCurve().decodePoint(point), domain);
+        ECDHBasicAgreement ecdh = new ECDHBasicAgreement();
+        ecdh.init(key);
+        BigInteger shared = ecdh.calculateAgreement(originator);
+        byte[] z = fixed(shared, (domain.getCurve().getFieldSize() + 7) / 8);
+        byte[] kek = new byte[length];
+        byte[] block = new byte[hash.getDigestSize()];
+        for (int counter = 1, offset = 0; offset < length; counter++, offset += block.length) {
+            hash.update(new byte[] {(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8), (byte) counter}, 0, 4);
+            hash.update(z, 0, z.length);
+            hash.update(info, 0, info.length);
+            hash.doFinal(block, 0);
+            System.arraycopy(block, 0, kek, offset, Math.min(block.length, length - offset));
+        }
+        byte[] wrapped = decode(text(child(child(encryptedKey, XENC, "CipherData"), XENC, "CipherValue")));
+        RFC3394WrapEngine wrap = new RFC3394WrapEngine(AESEngine.newInstance());
+        wrap.init(false, new KeyParameter(kek));
+        return wrap.unwrap(wrapped, 0, wrapped.length);
+    }
+
+    private static byte[] fixed(BigInteger value, int size) {
+        byte[] raw = value.toByteArray();
+        if (raw.length == size) return raw;
+        byte[] out = new byte[size];
+        if (raw.length > size) System.arraycopy(raw, raw.length - size, out, 0, size);
+        else System.arraycopy(raw, 0, out, size - raw.length, raw.length);
+        return out;
+    }
+
+    private static Element descendant(Element parent, String ns, String local) {
+        if (parent == null) return null;
+        var nodes = parent.getElementsByTagNameNS(ns, local);
+        return nodes.getLength() == 0 ? null : (Element) nodes.item(0);
+    }
+
     @Override
     public byte[] decryptContent(Element encryptedData, String contentCipher, byte[] contentKey) {
         throw new UnsupportedOperationException("no content cipher is routed to this library's own code");
@@ -155,7 +227,7 @@ public final class IyaXmlProvider implements XmlProvider {
     }
 
     private static Digest digest(String name) {
-        return switch (name) {
+        return switch (name == null ? "" : name) {
             case "SHA-384" -> new SHA384Digest();
             case "SHA-512" -> new SHA512Digest();
             default -> new SHA256Digest();

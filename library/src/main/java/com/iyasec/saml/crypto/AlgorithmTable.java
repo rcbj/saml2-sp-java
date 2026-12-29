@@ -42,6 +42,7 @@ public final class AlgorithmTable {
     static final String NIMBUS_NONE = "none announced (draft-ietf-jose-pq-composite-sigs)";
     static final String XMLSEC_MLDSA = "xmlsec 4.1.0 (ML-DSA is on its unreleased main branch)";
     static final String XMLSEC_NONE = "none announced";
+    static final String XMLSEC_ECDH = "xmlsec: a release whose ConcatKDF accepts the empty bit string \"00\" (4.0.4 refuses it): none announced";
 
     private static final String MORE = "http://www.w3.org/2001/04/xmldsig-more#";
     private static final String PQ = "http://www.w3.org/2026/08/xmldsig-more#";
@@ -84,9 +85,12 @@ public final class AlgorithmTable {
 
         put(rows, Kind.XML_KEY_TRANSPORT, XENC + "rsa-oaep-mgf1p", Provider.STANDARD, null);
         put(rows, Kind.XML_KEY_TRANSPORT, XENC11 + "rsa-oaep", Provider.STANDARD, null);
-        put(rows, Kind.XML_KEY_AGREEMENT, XENC11 + "ECDH-ES", Provider.STANDARD, null);
-        put(rows, Kind.XML_KEY_DERIVATION, XENC11 + "ConcatKDF", Provider.STANDARD, null);
-        for (String wrap : List.of("kw-aes128", "kw-aes192", "kw-aes256")) put(rows, Kind.XML_KEY_WRAP, XENC + wrap, Provider.STANDARD, null);
+        // Santuario 4.0.4 does ECDH-ES, and refuses a ConcatKDFParams bit string "00" (an empty
+        // value with its padding octet), which iya-sts writes for PartyUInfo and PartyVInfo.
+        put(rows, Kind.XML_KEY_AGREEMENT, XENC11 + "ECDH-ES", Provider.IYA, XMLSEC_ECDH);
+        put(rows, Kind.XML_KEY_DERIVATION, XENC11 + "ConcatKDF", Provider.IYA, XMLSEC_ECDH);
+        // Used only under ECDH-ES, so they follow its row.
+        for (String wrap : List.of("kw-aes128", "kw-aes192", "kw-aes256")) put(rows, Kind.XML_KEY_WRAP, XENC + wrap, Provider.IYA, XMLSEC_ECDH);
         for (String kem : List.of("ml-kem-512", "ml-kem-768", "ml-kem-1024")) put(rows, Kind.XML_KEM, PQ + kem, Provider.IYA, XMLSEC_NONE);
         // HKDF as ML-KEM's key derivation; Santuario 4.0.4 has HKDF only under ECDH-ES.
         put(rows, Kind.XML_KEY_DERIVATION, "http://www.w3.org/2021/04/xmldsig-more#hkdf", Provider.IYA, XMLSEC_NONE + " (with ML-KEM)");

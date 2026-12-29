@@ -28,8 +28,8 @@ import org.w3c.dom.NodeList;
 /**
  * The standard XML provider: Apache Santuario (xmlsec) for XML Signature (RSA PKCS#1 v1.5
  * and ECDSA with SHA-2, SHA-2 digests, enveloped-signature and the canonicalizations) and
- * XML Encryption (RSA-OAEP key transport, ECDH-ES with ConcatKDF and AES key wrap, AES-GCM
- * and AES-CBC content).
+ * XML Encryption (RSA-OAEP key transport, AES-GCM and AES-CBC content; it also unwraps ECDH-ES
+ * with ConcatKDF, for the day {@link AlgorithmTable} routes that row here).
  *
  * <p>Validation is always Santuario's secure validation. The post-quantum SignatureMethods
  * are this library's own {@code SignatureAlgorithmSpi}s ({@link IyaXmlProvider}), registered

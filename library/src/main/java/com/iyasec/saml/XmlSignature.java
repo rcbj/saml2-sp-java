@@ -97,6 +97,10 @@ public final class XmlSignature {
     static {
         SantuarioXmlProvider.init();
         SIGNATURE_ALGORITHMS.forEach((uri, name) -> URIS.put(name, uri));
+        // Methods this library signs with and does not accept on a received message; a caller's
+        // allow-list (SIGNATURE_ALGORITHMS) is checked before verifyValue.
+        URIS.put("SHA512withECDSA", SpKey.ECDSA_SHA512);
+        URIS.put("SLH-DSA-SHAKE-128s", SpKey.SLH_DSA_SHAKE_128S);
     }
 
     private XmlSignature() {}
