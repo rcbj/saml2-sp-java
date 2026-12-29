@@ -126,6 +126,46 @@ final class TestXmlEnc {
         return wrap(cipher, method + cipherData(wrapped), cek, plaintext, filler);
     }
 
+    /**
+     * RSA-OAEP (SHA-256, MGF1-SHA-256) and AES-256-GCM content of {@code realPlain}, with decoys
+     * a reader of the first EncryptionMethod and the last CipherData below each element would
+     * decrypt to {@code decoyPlain}:
+     * {@code "content"} puts an aes256-cbc EncryptionMethod first and a CipherData holding a
+     * real CBC encryption of the decoy under the same content key last in EncryptedData;
+     * {@code "key"} puts a CipherData holding a second wrapped content key last in the
+     * EncryptedKey, and a CipherData holding a GCM encryption of the decoy under that key last
+     * in EncryptedData.
+     */
+    static String rsaOaepWithDecoy(byte[] spki, String kind, String realPlain, String decoyPlain) throws Exception {
+        String gcm = XENC11 + "aes256-gcm";
+        byte[] cek = random(32);
+        String method = "<xenc:EncryptionMethod Algorithm=\"" + XENC11 + "rsa-oaep\"><ds:DigestMethod Algorithm=\"" + XENC + "sha256\"/>"
+            + "<xenc11:MGF xmlns:xenc11=\"" + XENC11 + "\" Algorithm=\"" + XENC11 + "mgf1sha256\"/></xenc:EncryptionMethod>";
+        String extraOpen = "<t:Extra xmlns:t=\"urn:test\">";
+        String keyDecoy = "";
+        String contentDecoyFirst = "";
+        String contentDecoyLast;
+        if ("content".equals(kind)) {
+            contentDecoyFirst = extraOpen + "<xenc:EncryptionMethod Algorithm=\"" + XENC + "aes256-cbc\"/></t:Extra>";
+            contentDecoyLast = extraOpen + cipherData(encrypt(XENC + "aes256-cbc", cek, decoyPlain.getBytes(StandardCharsets.UTF_8), -1)) + "</t:Extra>";
+        } else {
+            byte[] second = random(32);
+            keyDecoy = extraOpen + cipherData(oaep(spki, second)) + "</t:Extra>";
+            contentDecoyLast = extraOpen + cipherData(encrypt(gcm, second, decoyPlain.getBytes(StandardCharsets.UTF_8), -1)) + "</t:Extra>";
+        }
+        byte[] content = encrypt(gcm, cek, realPlain.getBytes(StandardCharsets.UTF_8), -1);
+        return "<saml:EncryptedAssertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><xenc:EncryptedData xmlns:xenc=\"" + XENC + "\" Type=\"" + XENC + "Element\">"
+            + contentDecoyFirst + "<xenc:EncryptionMethod Algorithm=\"" + gcm + "\"/><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><xenc:EncryptedKey>"
+            + method + cipherData(oaep(spki, cek)) + keyDecoy + "</xenc:EncryptedKey></ds:KeyInfo>" + cipherData(content) + contentDecoyLast
+            + "</xenc:EncryptedData></saml:EncryptedAssertion>";
+    }
+
+    private static byte[] oaep(byte[] spki, byte[] cek) throws Exception {
+        OAEPEncoding oaep = new OAEPEncoding(new RSABlindedEngine(), new SHA256Digest(), new SHA256Digest(), new byte[0]);
+        oaep.init(true, new ParametersWithRandom(publicKey(spki), RANDOM));
+        return oaep.processBlock(cek, 0, cek.length);
+    }
+
     private static String wrap(String cipher, String encryptedKeyBody, byte[] cek, String plaintext, int filler) throws Exception {
         byte[] content = encrypt(cipher, cek, plaintext.getBytes(StandardCharsets.UTF_8), filler);
         return "<saml:EncryptedAssertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"><xenc:EncryptedData xmlns:xenc=\"" + XENC + "\" Type=\"" + XENC + "Element\">"

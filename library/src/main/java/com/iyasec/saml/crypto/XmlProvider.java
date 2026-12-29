@@ -14,7 +14,9 @@ import org.w3c.dom.Node;
  * provider. The callers ({@code XmlSignature}, {@code XmlEncryption}) hold the policy and
  * check everything first: the method, digest and transform allow-lists, one Reference to
  * the element being consumed, unique IDs, the key's type and size, the key transport and
- * content cipher allow-lists, the CBC opt-in, and the one decryption error.
+ * content cipher allow-lists, the CBC opt-in, and the one decryption error. Each
+ * implementation repeats those checks (all but the CBC opt-in, which is the caller's
+ * configuration), so a direct caller of this public interface gets the same refusals.
  */
 public interface XmlProvider {
     /**
@@ -33,10 +35,12 @@ public interface XmlProvider {
      * the one Reference's digest.
      *
      * @param signature the {@code ds:Signature} element, a child of {@code target}
-     * @param target the element the one Reference must resolve to (its ID attribute is registered)
+     * @param target the element the one Reference must resolve to (its ID attribute is
+     *     registered as an ID on the caller's DOM, which stays)
+     * @param method the SignatureMethod the caller accepted; the loaded one must equal it
      * @return true only when both verify AND the Reference resolved to {@code target} itself
      */
-    boolean verifyEnveloped(Element signature, Element target, PublicKey key);
+    boolean verifyEnveloped(Element signature, Element target, String method, PublicKey key);
 
     /**
      * Signs {@code target} with an enveloped signature inserted before {@code before} (or as

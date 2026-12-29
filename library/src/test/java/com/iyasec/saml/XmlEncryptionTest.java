@@ -241,4 +241,61 @@ class XmlEncryptionTest {
             }
         }
     }
+
+    /** What Santuario alone decrypts, with none of this library's checks. */
+    private static String santuarioAlone(Element encrypted, java.security.PrivateKey jdk) throws Exception {
+        org.apache.xml.security.Init.init();
+        String xenc = "http://www.w3.org/2001/04/xmlenc#";
+        org.w3c.dom.Document document = encrypted.getOwnerDocument();
+        Element data = (Element) encrypted.getElementsByTagNameNS(xenc, "EncryptedData").item(0);
+        Element keyElement = (Element) encrypted.getElementsByTagNameNS(xenc, "EncryptedKey").item(0);
+        org.apache.xml.security.encryption.XMLCipher reader = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        reader.init(org.apache.xml.security.encryption.XMLCipher.DECRYPT_MODE, null);
+        String contentAlg = reader.loadEncryptedData(document, data).getEncryptionMethod().getAlgorithm();
+        org.apache.xml.security.encryption.XMLCipher unwrap = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        unwrap.init(org.apache.xml.security.encryption.XMLCipher.UNWRAP_MODE, jdk);
+        java.security.Key cek = unwrap.decryptKey(unwrap.loadEncryptedKey(document, keyElement), contentAlg);
+        org.apache.xml.security.encryption.XMLCipher decrypt = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        decrypt.init(org.apache.xml.security.encryption.XMLCipher.DECRYPT_MODE, cek);
+        return new String(decrypt.decryptToByteArray(data), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void decoysThatSantuarioAloneWouldDecryptAreRefused() throws Exception {
+        Keys.Generated rsa = Keys.generate("rsa", 2048);
+        XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(rsa.privateKeyPem());
+        String body = rsa.privateKeyPem().replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s+", "");
+        java.security.PrivateKey jdk = java.security.KeyFactory.getInstance("RSA")
+            .generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(java.util.Base64.getDecoder().decode(body)));
+        String real = "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_real\"/>";
+        String decoy = "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_decoy\"/>";
+        for (String kind : List.of("content", "key")) {
+            String xml = TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), kind, real, decoy);
+            assertEquals(decoy, santuarioAlone(element(xml), jdk), "control (" + kind + "): Santuario alone decrypts the decoy");
+            for (boolean allowCbc : List.of(false, true)) {
+                SamlError refused = assertThrows(SamlError.class, () -> XmlEncryption.decryptElement(element(xml), key, allowCbc), kind);
+                assertEquals(XmlEncryption.FAILED, refused.getMessage(), kind);
+            }
+        }
+    }
+
+    @Test
+    void anEncryptedKeyOutsideTheEncryptedDataKeyInfoIsRefused() throws Exception {
+        String xenc = "http://www.w3.org/2001/04/xmlenc#";
+        for (Map<String, Object> vector : vectors()) {
+            XmlEncryption.DecryptionKey key = XmlEncryption.DecryptionKey.fromPem(String.valueOf(vector.get("recipient_private_key_pem")));
+            for (String place : List.of("inside-the-key", "after-the-cipher-data")) {
+                Element encrypted = element(String.valueOf(vector.get("encrypted_xml")));
+                Element data = (Element) encrypted.getElementsByTagNameNS(xenc, "EncryptedData").item(0);
+                Element encryptedKey = (Element) data.getElementsByTagNameNS(xenc, "EncryptedKey").item(0);
+                Element copy = (Element) encryptedKey.cloneNode(true);
+                if ("inside-the-key".equals(place)) encryptedKey.appendChild(copy);
+                else data.appendChild(copy);
+                String label = vector.get("file") + " " + place;
+                SamlError refused = assertThrows(SamlError.class, () -> XmlEncryption.decryptElement(encrypted, key, false), label);
+                assertEquals(XmlEncryption.FAILED, refused.getMessage(), label);
+            }
+        }
+    }
 }
+

@@ -91,16 +91,14 @@ public final class XmlSignature {
         "http://www.w3.org/2001/04/xmlenc#sha512", "SHA-512"
     );
     private static final Map<String, String> URIS = new HashMap<>();
-    private static final Set<String> TRANSFORMS = Set.of(ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, C14N, C14N_COMMENTS);
-    private static final Set<String> CANONICALIZATIONS = TRANSFORMS.stream().filter(item -> !item.equals(ENVELOPED)).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    /** The Transform algorithms accepted in a Reference. */
+    public static final Set<String> TRANSFORMS = Set.of(ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, C14N, C14N_COMMENTS);
+    /** The CanonicalizationMethod algorithms accepted on SignedInfo. */
+    public static final Set<String> CANONICALIZATIONS = TRANSFORMS.stream().filter(item -> !item.equals(ENVELOPED)).collect(java.util.stream.Collectors.toUnmodifiableSet());
 
     static {
         SantuarioXmlProvider.init();
         SIGNATURE_ALGORITHMS.forEach((uri, name) -> URIS.put(name, uri));
-        // Methods this library signs with and does not accept on a received message; a caller's
-        // allow-list (SIGNATURE_ALGORITHMS) is checked before verifyValue.
-        URIS.put("SHA512withECDSA", SpKey.ECDSA_SHA512);
-        URIS.put("SLH-DSA-SHAKE-128s", SpKey.SLH_DSA_SHAKE_128S);
     }
 
     private XmlSignature() {}
@@ -188,7 +186,7 @@ public final class XmlSignature {
             boolean rewritten = value != sigBytes;
             if (rewritten) valueElement.setTextContent(Base64.getEncoder().encodeToString(value));
             try {
-                if (provider.verifyEnveloped(signature, element, key)) {
+                if (provider.verifyEnveloped(signature, element, sigAlg, key)) {
                     verified = true;
                     break;
                 }
@@ -221,6 +219,17 @@ public final class XmlSignature {
             Caught.warn(err);
             return false;
         }
+    }
+
+    /**
+     * Whether a key may verify an accepted SignatureMethod ({@link #SIGNATURE_ALGORITHMS}); the
+     * crypto providers repeat this check.
+     *
+     * @param method the SignatureMethod URI
+     */
+    public static boolean keyFitsMethod(PublicKey key, String method) {
+        String name = method == null ? null : SIGNATURE_ALGORITHMS.get(method);
+        return name != null && keyFits(key, name);
     }
 
     /**
@@ -331,16 +340,6 @@ public final class XmlSignature {
         } finally {
             if (removed != null) element.insertBefore(removed, anchor);
         }
-    }
-
-    private static String inclusive(Element transform) {
-        for (Node node = transform.getFirstChild(); node != null; node = node.getNextSibling()) {
-            if (node instanceof Element child && "InclusiveNamespaces".equals(child.getLocalName())) {
-                String list = child.getAttribute("PrefixList");
-                return list == null || list.isEmpty() ? null : list;
-            }
-        }
-        return null;
     }
 
     static byte[] canonicalize(Node node, String algorithm, String inclusive) {

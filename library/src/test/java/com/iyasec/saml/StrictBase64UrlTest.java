@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
  */
 class StrictBase64UrlTest {
     private static final String ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    private static final List<String> ALGS = List.of("RS256", "PS256", "ES256", "ES256K", "EdDSA-ed25519", "ML-DSA-44", "SLH-DSA-SHA2-128s", "ML-DSA-44-ES256-draft07");
+    private static final List<String> ALGS = List.of("RS256", "PS256", "ES256", "ES256K", "EdDSA-ed25519", "ML-DSA-44", "SLH-DSA-SHA2-128s", "ML-DSA-44-ES256-draft07", "ML-DSA-65-ES256-draft07");
 
     /** The same octets under a lenient decoder, with the last character's lowest (unused) bit set. */
     static String nonCanonical(String segment) {
@@ -43,15 +43,23 @@ class StrictBase64UrlTest {
         assertThrows(IllegalArgumentException.class, () -> Base64Url.decode("A"));
     }
 
+    /**
+     * The signature segment is the case that matters: a header or payload change also changes
+     * the signing input, so even a lenient decoder fails it, but a signature whose last
+     * character differs only in its unused bits decodes to the same signature. The header and
+     * payload are still checked to be refused by the strict decoder itself.
+     */
     @Test
     void aNonCanonicalLastCharacterIsRefusedInEverySegment() {
-        int refused = 0;
+        int signatures = 0;
+        int expected = 0;
         for (String alg : ALGS) {
             Map<String, Object> vector = SignatureVectorsTest.load("jws/" + alg + ".json");
             String token = String.valueOf(vector.get("token"));
             List<Map<String, Object>> keys = SignatureVectorsTest.keys(vector);
             Jws.verifyCompact(token, keys);
             String[] parts = token.split("\\.", -1);
+            if (parts[2].length() % 4 != 0) expected++;
             for (int index = 0; index < 3; index++) {
                 String changed = nonCanonical(parts[index]);
                 if (changed == null) continue;
@@ -60,10 +68,14 @@ class StrictBase64UrlTest {
                 String altered = String.join(".", copy);
                 SamlError err = assertThrows(SamlError.class, () -> Jws.verifyCompact(altered, keys), alg + " segment " + index);
                 assertEquals("signature", err.code);
-                refused++;
+                String segment = index == 0 ? "header" : index == 1 ? "payload" : "signature";
+                assertEquals("the SET's " + segment + " is not base64url", err.getMessage(), alg + " segment " + index);
+                if (index == 2) signatures++;
             }
         }
-        assertTrue(refused >= ALGS.size(), "a signature segment of every algorithm was tried: " + refused);
+        assertEquals(expected, signatures, "every signature segment with unused bits was tried");
+        // RSA signatures here are a multiple of three octets, so they have no unused bits to alter.
+        assertTrue(signatures >= 7, "signature segments tried, standard and iya rows alike: " + signatures);
     }
 
     @Test
@@ -85,10 +97,12 @@ class StrictBase64UrlTest {
                     keys.add(copy);
                 }
                 if (!changedOne) continue;
-                assertThrows(SamlError.class, () -> Jws.verifyCompact(token, keys), alg + " " + member);
+                SamlError err = assertThrows(SamlError.class, () -> Jws.verifyCompact(token, keys), alg + " " + member);
+                assertEquals("the SET's signature does not verify against the transmitter's keys", err.getMessage(), alg + " " + member);
                 refused++;
             }
         }
-        assertTrue(refused > 0);
+        // Standard (ES256, ES256K) and iya (EdDSA, ML-DSA, SLH-DSA, a composite) rows alike.
+        assertTrue(refused >= 8, "key members tried: " + refused);
     }
 }

@@ -3,6 +3,7 @@
 package com.iyasec.saml.crypto;
 
 import com.iyasec.saml.Caught;
+import com.iyasec.saml.XmlEncryption;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.util.HexFormat;
@@ -54,7 +55,8 @@ import org.w3c.dom.Node;
  *       (draft-eastlake-rfc9231bis-xmlsec-uris, pure, empty context), as Santuario
  *       {@link SignatureAlgorithmSpi}s registered through {@link SignatureAlgorithm#register}, so
  *       Santuario parses, canonicalizes and digests and only the signature primitive is here.
- *       Their signing and verification methods therefore go through Santuario too.</li>
+ *       Their signing and verification methods therefore go through Santuario too. The SPIs
+ *       work only inside this library's own calls ({@link #registerSignatureMethods}).</li>
  *   <li>ML-KEM-512/768/1024 key encapsulation with HKDF (the HKDF output is the content key).</li>
  *   <li>ECDH-ES with ConcatKDF and AES key wrap: Santuario 4.0.4 has it, and refuses the empty
  *       ConcatKDFParams bit string {@code "00"} that iya-sts sends.</li>
@@ -98,45 +100,70 @@ public final class IyaXmlProvider implements XmlProvider {
      * once, from {@link SantuarioXmlProvider}'s class initialiser; a row moved to
      * {@link Provider#STANDARD} is no longer registered, so Santuario's own implementation runs.
      *
-     * <p><b>The registration is process-wide</b>: Santuario keeps one table of SignatureMethod
-     * implementations per JVM (per class loader), shared by every component that uses it. When
-     * another component registered one of these URIs first, the implementation it registered is
-     * not this library's, and this class refuses to initialise (fail closed) rather than verify
-     * with code it has not chosen; {@link #ours} is also checked at every use.
+     * <p><b>Santuario's table of SignatureMethods is process-wide</b> (one per class loader),
+     * so the registration is visible to every other user of Santuario in the process. It
+     * does not let them verify or sign with these methods: each SPI works only inside a call
+     * this library makes ({@link #within}), and anywhere else it refuses to initialise, as an
+     * unregistered method would. When another implementation already holds one of the URIs
+     * (another component, or a future Santuario release), that method is refused here at
+     * every use (fail closed, {@link #ours}); the other methods are unaffected.
      */
     static void registerSignatureMethods() {
         for (AlgorithmTable.Row row : AlgorithmTable.rows(AlgorithmTable.Kind.XML_SIGNATURE_METHOD, Provider.IYA)) {
             Class<? extends SignatureAlgorithmSpi> spi = SPIS.get(row.name());
             if (spi == null) throw new IllegalStateException("no implementation for " + row.name());
-            try {
-                SignatureAlgorithm.register(row.name(), spi);
-            } catch (AlgorithmAlreadyRegisteredException err) {
-                // Registered before: by this library in another initialisation, or by someone else.
-                Caught.warn(err);
-            } catch (Exception err) {
-                Caught.error(err);
-                throw new IllegalStateException("the SignatureMethod " + row.name() + " cannot be registered", err);
-            }
-            ours(row.name());
+            register(row.name(), spi);
         }
     }
 
     /**
-     * Fails unless Santuario's implementation of the SignatureMethod is this library's.
+     * Registers one SPI, and checks that the implementation now registered for the URI is
+     * this library's.
      *
-     * @throws IllegalStateException when another implementation is registered for the URI
+     * @return whether it is; when it is not, the error is logged and {@link #ours} refuses the method
      */
-    static void ours(String uri) {
-        String provider;
+    static boolean register(String uri, Class<? extends SignatureAlgorithmSpi> spi) {
         try {
-            provider = new SignatureAlgorithm(SantuarioXmlProvider.emptyDocument(), uri).getJCEProviderName();
+            SignatureAlgorithm.register(uri, spi);
+        } catch (AlgorithmAlreadyRegisteredException err) {
+            // Registered before: by this library in another initialisation, or by someone else.
+            Caught.warn(err);
         } catch (Exception err) {
             Caught.error(err);
-            throw new IllegalStateException("the SignatureMethod " + uri + " has no usable implementation", err);
+            throw new IllegalStateException("the SignatureMethod " + uri + " cannot be registered", err);
         }
-        if (!SPI_PROVIDER_NAME.equals(provider)) {
-            throw new IllegalStateException("the SignatureMethod " + uri + " is registered with Santuario by another component ("
-                + provider + "); this library does not use it");
+        try {
+            ours(uri);
+            return true;
+        } catch (IllegalStateException err) {
+            Caught.error(err);
+            return false;
+        }
+    }
+
+    /** How deep the current thread is inside a call of this library that may use the SPIs. */
+    private static final ThreadLocal<int[]> ACTIVE = ThreadLocal.withInitial(() -> new int[1]);
+
+    /** A step that may throw. */
+    @FunctionalInterface
+    interface Step<T> {
+        T run() throws Exception;
+    }
+
+    /** Runs a step during which this thread may initialise the post-quantum SPIs. */
+    static <T> T within(Step<T> step) throws Exception {
+        int[] depth = ACTIVE.get();
+        depth[0]++;
+        try {
+            return step.run();
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private static void requireActive(String name) throws XMLSignatureException {
+        if (ACTIVE.get()[0] == 0) {
+            throw new XMLSignatureException("empty", new Object[] {name + " is available only to com.iyasec.saml"});
         }
     }
 
@@ -156,8 +183,8 @@ public final class IyaXmlProvider implements XmlProvider {
     }
 
     @Override
-    public boolean verifyEnveloped(Element signature, Element target, PublicKey key) {
-        return SantuarioXmlProvider.INSTANCE.verifyEnveloped(signature, target, key);
+    public boolean verifyEnveloped(Element signature, Element target, String method, PublicKey key) {
+        return SantuarioXmlProvider.INSTANCE.verifyEnveloped(signature, target, method, key);
     }
 
     @Override
@@ -172,8 +199,20 @@ public final class IyaXmlProvider implements XmlProvider {
     @Override
     public byte[] contentKey(Element encryptedKey, String method, String contentCipher, int keyLength,
                              PrivateKey jdkKey, AsymmetricKeyParameter key) throws Exception {
-        if (WRAPS.containsKey(method)) return ecdhEsUnwrap(encryptedKey, method, (ECPrivateKeyParameters) key);
+        // The policy again, so a direct caller gets the checks the facade makes.
+        XmlEncryption.checkStructure(encryptedKey);
+        if (!method.equals(algorithm(child(encryptedKey, XENC, "EncryptionMethod")))) throw new IllegalArgumentException("the key method is not " + method);
+        if (AlgorithmTable.provider(AlgorithmTable.Kind.XML_CONTENT_CIPHER, contentCipher) == null) throw new IllegalArgumentException("content cipher " + contentCipher);
+        if (WRAPS.containsKey(method)) {
+            if (!(key instanceof ECPrivateKeyParameters ec)) throw new IllegalArgumentException("not an EC key");
+            XmlEncryption.checkKeyAgreement(encryptedKey, ec);
+            return ecdhEsUnwrap(encryptedKey, method, ec);
+        }
         if (!(key instanceof MLKEMPrivateKeyParameters dk)) throw new IllegalArgumentException("not an ML-KEM key");
+        MLKEMParameters set = dk.getParameters();
+        String size = set == MLKEMParameters.ml_kem_512 ? "512" : set == MLKEMParameters.ml_kem_768 ? "768" : set == MLKEMParameters.ml_kem_1024 ? "1024" : "";
+        if (size.isEmpty() || !method.endsWith("-" + size)) throw new IllegalArgumentException("the ML-KEM key is not for " + method);
+        XmlEncryption.checkMlKem(encryptedKey, contentCipher, keyLength);
         Element method0 = child(encryptedKey, XENC, "EncryptionMethod");
         Element params = child(child(method0, XENC11, "KeyDerivationMethod"), DSIG_MORE_2021, "HKDFParams");
         String prf = PRFS.get(algorithm(child(params, DSIG_MORE_2021, "PRF")));
@@ -257,9 +296,10 @@ public final class IyaXmlProvider implements XmlProvider {
 
     private static Digest digest(String name) {
         return switch (name == null ? "" : name) {
+            case "SHA-256" -> new SHA256Digest();
             case "SHA-384" -> new SHA384Digest();
             case "SHA-512" -> new SHA512Digest();
-            default -> new SHA256Digest();
+            default -> throw new IllegalArgumentException("the digest " + name + " is not supported");
         };
     }
 
@@ -362,6 +402,7 @@ public final class IyaXmlProvider implements XmlProvider {
 
         @Override
         protected void engineInitSign(Key signingKey) throws XMLSignatureException {
+            requireActive(name);
             AsymmetricKeyParameter key = signingKey instanceof LightweightKey light ? light.key : null;
             boolean fits = name.startsWith("ML-DSA")
                 ? key instanceof MLDSAPrivateKeyParameters ml && mlParameters().equals(ml.getParameters())
@@ -406,6 +447,7 @@ public final class IyaXmlProvider implements XmlProvider {
         /** Accepts only a public key whose SubjectPublicKeyInfo carries this method's OID, with no parameters. */
         @Override
         protected void engineInitVerify(Key verificationKey) throws XMLSignatureException {
+            requireActive(name);
             byte[] encoded = verificationKey instanceof PublicKey pub ? pub.getEncoded() : null;
             byte[] raw = null;
             try {

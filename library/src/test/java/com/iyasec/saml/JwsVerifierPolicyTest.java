@@ -139,4 +139,18 @@ class JwsVerifierPolicyTest {
             assertEquals("signature", refused.code, header);
         }
     }
+    @Test
+    void aDeeplyNestedHeaderIsRefusedWithoutExhaustingTheStack() throws Exception {
+        KeyPair pair = rsa2048();
+        List<Map<String, Object>> keys = List.of(jwk(pair, "k"));
+        String deep = "{\"alg\":\"RS256\",\"a\":" + "[".repeat(50_000) + "]".repeat(50_000) + "}";
+        SamlError refused = assertThrows(SamlError.class, () -> Jws.verifyCompact(token(pair, deep), keys));
+        assertEquals("signature", refused.code);
+        String unclosed = "{\"a\":" + "[".repeat(50_000);
+        assertThrows(IllegalArgumentException.class, () -> Json.parse(unclosed));
+        String atTheLimit = "{\"a\":" + "[".repeat(Json.MAX_DEPTH - 1) + "]".repeat(Json.MAX_DEPTH - 1) + "}";
+        assertTrue(Json.parse(atTheLimit) instanceof Map);
+        String escaped = "{\"a\":\"[[[\\\"[[[\"}";
+        assertEquals("[[[\"[[[", ((Map<?, ?>) Json.parse(escaped)).get("a"));
+    }
 }

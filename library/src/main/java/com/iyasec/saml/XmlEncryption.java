@@ -199,7 +199,7 @@ public final class XmlEncryption {
     public static String decryptElement(Element encrypted, DecryptionKey key, boolean allowCbc) {
         Element data = child(encrypted, XENC, "EncryptedData");
         if (data == null) fail("<" + encrypted.getLocalName() + "> has no EncryptedData");
-        onlyDirect(data);
+        checkStructure(data);
         String alg = algorithm(child(data, XENC, "EncryptionMethod"));
         CipherSpec cipher = CIPHERS.get(alg);
         if (cipher == null) fail("the content is encrypted with " + named(alg) + ", which is not supported (AES-GCM; AES-CBC only when allowed)");
@@ -221,31 +221,110 @@ public final class XmlEncryption {
 
     /**
      * Refuses, with the one error, an EncryptedData or EncryptedKey whose EncryptionMethod or
-     * CipherData is anything but its one direct child: the checks here read the direct child,
-     * and a decoy anywhere else below the element (outside an EncryptedKey it carries, which is
-     * checked on its own) must not be what the cryptography reads instead.
+     * CipherData is anything but its one direct child, or that carries a CipherReference: the
+     * checks here read the direct child, and a decoy anywhere else below the element must not
+     * be what the cryptography reads instead. The one place another EncryptedKey may sit is an
+     * EncryptedData's own direct {@code ds:KeyInfo}, and it is checked on its own; an
+     * EncryptedKey anywhere else below the element, or below an EncryptedKey, is refused.
+     * The crypto providers repeat this check, so it holds when they are called directly.
+     *
+     * @throws SamlError the one error, {@link #FAILED}
      */
-    private static void onlyDirect(Element owner) {
+    public static void checkStructure(Element owner) {
+        boolean data = "EncryptedData".equals(owner.getLocalName());
+        for (Element key : descendants(owner, XENC, "EncryptedKey")) {
+            if (!data || !(key.getParentNode() instanceof Element info) || info.getParentNode() != owner
+                    || !DS.equals(info.getNamespaceURI()) || !"KeyInfo".equals(info.getLocalName())) {
+                throw new SamlError("decryption", FAILED);
+            }
+        }
         for (String local : List.of("EncryptionMethod", "CipherData")) {
             Element direct = child(owner, XENC, local);
-            int count = 0;
             for (Element found : descendants(owner, XENC, local)) {
-                if (insideAnotherEncryptedKey(found, owner)) continue;
+                if (data && insideCarriedKey(found, owner)) continue;
                 if (found != direct) throw new SamlError("decryption", FAILED);
-                count++;
             }
-            if (count > 1) throw new SamlError("decryption", FAILED);
         }
         for (Element found : descendants(owner, XENC, "CipherReference")) {
-            if (!insideAnotherEncryptedKey(found, owner)) throw new SamlError("decryption", FAILED);
+            if (!(data && insideCarriedKey(found, owner))) throw new SamlError("decryption", FAILED);
         }
     }
 
-    private static boolean insideAnotherEncryptedKey(Element found, Element owner) {
+    private static boolean insideCarriedKey(Element found, Element owner) {
         for (org.w3c.dom.Node node = found.getParentNode(); node != null && node != owner; node = node.getParentNode()) {
             if (node instanceof Element element && XENC.equals(element.getNamespaceURI()) && "EncryptedKey".equals(element.getLocalName())) return true;
         }
         return false;
+    }
+
+    /**
+     * The RSA-OAEP parameters of an EncryptedKey: the method, its digest (SHA-1/256/384/512),
+     * its mask generation function and OAEPparams. The crypto providers repeat it.
+     *
+     * @throws SamlError when a parameter is not supported
+     */
+    public static void checkKeyTransport(Element encryptedKey) {
+        Element method = child(encryptedKey, XENC, "EncryptionMethod");
+        String alg = algorithm(method);
+        if (!RSA_OAEP_MGF1P.equals(alg) && !RSA_OAEP.equals(alg)) fail("the content key is protected with " + named(alg) + ", which is not RSA-OAEP");
+        String digest = DIGESTS.getOrDefault(algorithm(child(method, DS, "DigestMethod"), "http://www.w3.org/2000/09/xmldsig#sha1"), "");
+        if (digest.isEmpty()) fail("the OAEP digest " + algorithm(child(method, DS, "DigestMethod")) + " is not supported");
+        String mgf = "SHA-1";
+        if (RSA_OAEP.equals(alg)) {
+            Element mgfElement = child(method, XENC11, "MGF");
+            if (mgfElement != null) {
+                mgf = MGFS.getOrDefault(algorithm(mgfElement), "");
+                if (mgf.isEmpty()) fail("the OAEP mask generation function " + algorithm(mgfElement) + " is not supported");
+            }
+        }
+        Element params = child(method, XENC, "OAEPparams");
+        if (params != null) base64(text(params));
+    }
+
+    /**
+     * The ECDH-ES AgreementMethod of an EncryptedKey wrapped with AES key wrap: ConcatKDF with
+     * SHA-256/384/512, its bit strings, and an originator key on the decryption key's curve.
+     * The crypto providers repeat it.
+     *
+     * @throws SamlError when a parameter is not supported
+     */
+    public static void checkKeyAgreement(Element encryptedKey, ECPrivateKeyParameters key) {
+        Element agreement = agreementMethod(encryptedKey);
+        if (key == null) fail("the content key needs an EC decryption key");
+        checkEcdhEs(agreement, key);
+    }
+
+    private static Element agreementMethod(Element encryptedKey) {
+        String alg = algorithm(child(encryptedKey, XENC, "EncryptionMethod"));
+        if (!WRAPS.containsKey(alg)) fail("the content key is protected with " + named(alg) + ", which is not an AES key wrap");
+        Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
+        if (agreement == null || !ECDH_ES.equals(algorithm(agreement))) {
+            fail("the content key is wrapped with " + alg + " and no ECDH-ES AgreementMethod; nothing else derives the wrapping key");
+        }
+        return agreement;
+    }
+
+    /**
+     * The ML-KEM method of an EncryptedKey and its HKDF: the PRF, the KeyLength of the content
+     * cipher, and the Info {@code "<kem URI>|<content cipher URI>"}. The crypto providers repeat it.
+     *
+     * @throws SamlError when a parameter is not supported
+     */
+    public static void checkMlKem(Element encryptedKey, String contentAlg, int keyLength) {
+        Element method = child(encryptedKey, XENC, "EncryptionMethod");
+        String alg = algorithm(method);
+        if (!KEY_METHODS.get("ML-KEM-512").contains(alg) && !KEY_METHODS.get("ML-KEM-768").contains(alg) && !KEY_METHODS.get("ML-KEM-1024").contains(alg)) {
+            fail("the content key is protected with " + named(alg) + ", which is not ML-KEM");
+        }
+        Element kdf = child(method, XENC11, "KeyDerivationMethod");
+        if (kdf == null || !HKDF.equals(algorithm(kdf))) fail("the ML-KEM key derivation must be " + HKDF);
+        Element params = child(kdf, DSIG_MORE_2021, "HKDFParams");
+        String prf = PRFS.getOrDefault(algorithm(child(params, DSIG_MORE_2021, "PRF")), "");
+        if (prf.isEmpty()) fail("the HKDF PRF " + named(algorithm(child(params, DSIG_MORE_2021, "PRF"))) + " is not supported (hmac-sha256/384/512)");
+        if (keyLengthOf(params) != keyLength) fail("the HKDF KeyLength is not the content cipher's key length (" + keyLength + ")");
+        byte[] info = base64(text(child(params, DSIG_MORE_2021, "Info")));
+        byte[] expected = (alg + "|" + contentAlg).getBytes(StandardCharsets.US_ASCII);
+        if (!Arrays.equals(info, expected)) fail("the HKDF Info is not \"<kem URI>|<content cipher URI>\"");
     }
 
     /** A CipherValue's octets; a CipherReference is never followed, and its absence is the one error. */
@@ -257,45 +336,23 @@ public final class XmlEncryption {
     }
 
     private static byte[] contentKey(Element encryptedKey, DecryptionKey key, String contentAlg, int keyLength) {
-        onlyDirect(encryptedKey);
+        checkStructure(encryptedKey);
         Element method = child(encryptedKey, XENC, "EncryptionMethod");
         String alg = algorithm(method);
         byte[] out;
         if (RSA_OAEP_MGF1P.equals(alg) || RSA_OAEP.equals(alg)) {
             needs(key, "RSA", alg);
-            String digest = DIGESTS.getOrDefault(algorithm(child(method, DS, "DigestMethod"), "http://www.w3.org/2000/09/xmldsig#sha1"), "");
-            if (digest.isEmpty()) fail("the OAEP digest " + algorithm(child(method, DS, "DigestMethod")) + " is not supported");
-            String mgf = "SHA-1";
-            if (RSA_OAEP.equals(alg)) {
-                Element mgfElement = child(method, XENC11, "MGF");
-                if (mgfElement != null) {
-                    mgf = MGFS.getOrDefault(algorithm(mgfElement), "");
-                    if (mgf.isEmpty()) fail("the OAEP mask generation function " + algorithm(mgfElement) + " is not supported");
-                }
-            }
-            Element params = child(method, XENC, "OAEPparams");
-            if (params != null) base64(text(params));
+            checkKeyTransport(encryptedKey);
             out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEY_TRANSPORT, alg, alg, contentAlg, keyLength, key);
         } else if (WRAPS.containsKey(alg)) {
-            Element agreement = descendant(child(encryptedKey, DS, "KeyInfo"), XENC, "AgreementMethod");
-            if (agreement == null || !ECDH_ES.equals(algorithm(agreement))) {
-                fail("the content key is wrapped with " + alg + " and no ECDH-ES AgreementMethod; nothing else derives the wrapping key");
-            }
+            agreementMethod(encryptedKey);
             needs(key, "EC", ECDH_ES);
-            checkEcdhEs(agreement, (ECPrivateKeyParameters) key.key);
+            checkKeyAgreement(encryptedKey, (ECPrivateKeyParameters) key.key);
             out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEY_AGREEMENT, ECDH_ES, alg, contentAlg, keyLength, key);
         } else if (KEY_METHODS.get("ML-KEM-512").contains(alg) || KEY_METHODS.get("ML-KEM-768").contains(alg) || KEY_METHODS.get("ML-KEM-1024").contains(alg)) {
             String kem = "ML-KEM-" + alg.substring(alg.lastIndexOf('-') + 1);
             needs(key, kem, alg);
-            Element kdf = child(method, XENC11, "KeyDerivationMethod");
-            if (kdf == null || !HKDF.equals(algorithm(kdf))) fail("the ML-KEM key derivation must be " + HKDF);
-            Element params = child(kdf, DSIG_MORE_2021, "HKDFParams");
-            String prf = PRFS.getOrDefault(algorithm(child(params, DSIG_MORE_2021, "PRF")), "");
-            if (prf.isEmpty()) fail("the HKDF PRF " + named(algorithm(child(params, DSIG_MORE_2021, "PRF"))) + " is not supported (hmac-sha256/384/512)");
-            if (keyLengthOf(params) != keyLength) fail("the HKDF KeyLength is not the content cipher's key length (" + keyLength + ")");
-            byte[] info = base64(text(child(params, DSIG_MORE_2021, "Info")));
-            byte[] expected = (alg + "|" + contentAlg).getBytes(StandardCharsets.US_ASCII);
-            if (!Arrays.equals(info, expected)) fail("the HKDF Info is not \"<kem URI>|<content cipher URI>\"");
+            checkMlKem(encryptedKey, contentAlg, keyLength);
             out = unwrap(encryptedKey, AlgorithmTable.Kind.XML_KEM, alg, alg, contentAlg, keyLength, key);
         } else {
             fail("the content key is protected with " + named(alg) + ", which is not supported (RSA-OAEP, ECDH-ES with AES key wrap, ML-KEM)");

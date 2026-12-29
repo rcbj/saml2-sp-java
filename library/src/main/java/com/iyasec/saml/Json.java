@@ -11,8 +11,12 @@ import java.util.Map;
 public final class Json {
     private Json() {}
 
+    /** The deepest nesting of objects and arrays accepted. */
+    public static final int MAX_DEPTH = 64;
+
     public static Object parse(String text) {
         String trimmed = text == null ? "" : text.strip();
+        checkDepth(trimmed);
         try {
             if (trimmed.startsWith("[")) return JSONObjectUtils.parse("{\"v\":" + trimmed + "}").get("v");
             if (trimmed.startsWith("{")) return new LinkedHashMap<>(JSONObjectUtils.parse(trimmed));
@@ -33,5 +37,28 @@ public final class Json {
         wrapped.put("v", value);
         String json = JSONObjectUtils.toJSONString(wrapped);
         return json.substring(json.indexOf(':') + 1, json.length() - 1);
+    }
+
+    /**
+     * Refuses text nested deeper than {@link #MAX_DEPTH}, before any parser sees it. The scan
+     * is a loop, never a recursion, so no input can exhaust the stack here, and the parser is
+     * never handed one that could exhaust it there.
+     */
+    static void checkDepth(String text) {
+        int depth = 0;
+        boolean inString = false;
+        for (int index = 0; index < text.length(); index++) {
+            char c = text.charAt(index);
+            if (inString) {
+                if (c == '\\') index++;
+                else if (c == '"') inString = false;
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == '{' || c == '[') {
+                if (++depth > MAX_DEPTH) throw new IllegalArgumentException("JSON nested deeper than " + MAX_DEPTH);
+            } else if (c == '}' || c == ']') {
+                depth--;
+            }
+        }
     }
 }
