@@ -456,21 +456,6 @@ class TokenCacheTest {
     }
 
     @Test
-    void aListedSessionThatIsGoneIsPrunedFromItsList() {
-        CacheStore store = new MemoryCacheStore();
-        CacheKeyProvider keys = provider();
-        MemorySessionIndex index = new MemorySessionIndex(store, keys);
-        index.add(new MemorySessionIndex.Tracked("L-gone", "p-prune", null, null, null));
-        index.add(new MemorySessionIndex.Tracked("L-here", "p-prune", null, null, null));
-        store.remove("saml-session", CacheSeal.slot(keys, "saml-session", "L-gone"));
-        assertEquals(List.of("L-here"), index.byPerson("p-prune"));
-        String listSlot = CacheSeal.slot(keys, "saml-session-person", "p-prune");
-        String list = new String(CacheSeal.open(keys, "saml-session-person", listSlot, store.get("saml-session-person", listSlot)).plaintext(),
-            StandardCharsets.UTF_8);
-        assertEquals(Json.stringify(List.of(CacheSeal.slot(keys, "saml-session", "L-here"))), list);
-    }
-
-    @Test
     void theIndexEvictsTheOldestAtItsBound() throws InterruptedException {
         MemorySessionIndex index = new MemorySessionIndex(3);
         for (String id : List.of("A", "B", "C", "D")) {

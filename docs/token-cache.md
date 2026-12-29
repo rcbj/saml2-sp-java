@@ -143,6 +143,11 @@ At the size bound a new session evicts the oldest session slots through
 only the entry it evicts. A store whose `oldest` returns null (the default)
 keeps no order and is not evicted by the index; bound it in the store.
 
+A lookup by person, address or SessionIndex drops a listed session whose entry
+is gone from its list, but only after seeing it gone for a minute: a sign-in
+writes the lists before the session, so a session absent for a moment may be
+one being added.
+
 **The replay cache fails closed, and still frees space without a key.** A
 value carries its expiry in plaintext in front of the envelope, and the
 envelope's additional authenticated data binds that expiry. A value whose

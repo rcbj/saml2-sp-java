@@ -12,6 +12,7 @@ import com.iyasec.saml.MemoryCacheStore;
 import com.iyasec.saml.SamlError;
 import com.iyasec.saml.SamlLogin;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Which of the application's own sessions belong to which person and
@@ -63,6 +65,17 @@ public final class MemorySessionIndex {
     private final CacheStore store;
     private final CacheKeyProvider keys;
     private final int max;
+    /**
+     * How long a listed slot must have been seen without its session before
+     * find() prunes it: add() lists a session before writing it, so a slot
+     * absent for a moment may be a sign-in in progress.
+     */
+    static final long PRUNE_GRACE_MS = 60_000;
+    private static final int MAX_SUSPECTS = 10_000;
+    // List slot and session slot (both HMACs) -> when find() first saw the
+    // session absent. This process's only; bounded at MAX_SUSPECTS.
+    private final Map<String, Long> suspects = new ConcurrentHashMap<>();
+    private volatile Clock clock = Clock.systemUTC();
     private volatile long idleMs = Config.TokenCache.DEFAULT_IDLE_TIMEOUT_SEC * 1000;
     private volatile long absoluteMs = Config.TokenCache.DEFAULT_ABSOLUTE_LIFETIME_SEC * 1000;
 
@@ -112,6 +125,12 @@ public final class MemorySessionIndex {
      *                still finds a session the application never touches)
      * @return this index
      */
+    /** The clock lifetimes and the pruning grace are measured on (tests). */
+    MemorySessionIndex clock(Clock clock) {
+        this.clock = clock;
+        return this;
+    }
+
     public MemorySessionIndex idleTimeoutSec(long seconds) {
         if (seconds < 0) throw new SamlError("config", "tokenCache.idleTimeoutSec must be 0 (off) or a number of seconds");
         this.idleMs = seconds * 1000;
@@ -144,7 +163,7 @@ public final class MemorySessionIndex {
     public void add(Tracked session) {
         Tracked lowered = session.email == null ? session : session.withEmail(session.email.toLowerCase());
         String slot = slot(SESSIONS, lowered.localId);
-        long now = Instant.now().toEpochMilli();
+        long now = clock.millis();
         Entry next = new Entry(lowered, now, now);
         // The lists first, then the session: a revocation that can read the
         // session can also find it through every list it belongs to.
@@ -199,7 +218,7 @@ public final class MemorySessionIndex {
         String slot = slot(SESSIONS, localId);
         String held = store.get(SESSIONS, slot);
         if (held == null) return false;
-        long now = Instant.now().toEpochMilli();
+        long now = clock.millis();
         Entry entry = live(slot, held, now);
         if (entry == null) return false;
         if (now - entry.lastUsedAt >= TOUCH_MS) {
@@ -225,14 +244,15 @@ public final class MemorySessionIndex {
 
     /**
      * The live sessions a list names. A listed slot whose session is absent is
-     * pruned from the list (a list this process cannot open is left alone).
-     * add() lists a session before writing it, so absent may mean "being
-     * added": after pruning, a slot whose session has appeared meanwhile is
-     * listed again, so a concurrent sign-in is never left unlisted.
+     * pruned from the list only once find() has seen it absent for {@link
+     * #PRUNE_GRACE_MS}: add() lists a session before writing it, so a slot
+     * absent for a moment may be a sign-in in progress, and pruning it at once
+     * would hide that session from a revocation. A list this process cannot
+     * open is left alone.
      */
     private List<String> find(String namespace, String value, java.util.function.Predicate<Tracked> match) {
         String listSlot = slot(namespace, value);
-        long now = Instant.now().toEpochMilli();
+        long now = clock.millis();
         List<String> out = new ArrayList<>();
         List<String> listed = list(namespace, listSlot, store.get(namespace, listSlot));
         if (listed == null) return out;
@@ -243,10 +263,20 @@ public final class MemorySessionIndex {
                 absent.add(slot);
                 continue;
             }
+            if (!suspects.isEmpty()) suspects.remove(listSlot + " " + slot);
             Entry entry = live(slot, held, now);
             if (entry != null && match.test(entry.session)) out.add(entry.session.localId);
         }
         for (String slot : absent) {
+            String suspect = listSlot + " " + slot;
+            Long first = suspects.get(suspect);
+            if (first == null) {
+                if (suspects.size() < MAX_SUSPECTS) suspects.putIfAbsent(suspect, now);
+                continue;
+            }
+            if (now - first < PRUNE_GRACE_MS) continue;
+            suspects.remove(suspect);
+            if (store.get(SESSIONS, slot) != null) continue;
             unlist(namespace, value, slot);
             if (store.get(SESSIONS, slot) != null) index(namespace, value, slot);
         }
