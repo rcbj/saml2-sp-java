@@ -111,7 +111,12 @@ public final class SignalsReceiver {
     public SignalsReceiver sessionIndex(MemorySessionIndex index) { this.index = index; return this; }
     public SignalsReceiver subjectAttribute(String attribute) { this.subjectAttribute = attribute; return this; }
     public SignalsReceiver description(String description) { this.description = description; return this; }
-    public SignalsReceiver pollIntervalMs(int pollIntervalMs) { this.pollIntervalMs = pollIntervalMs; return this; }
+    /** Milliseconds between polls; at least 1. */
+    public SignalsReceiver pollIntervalMs(int pollIntervalMs) {
+        if (pollIntervalMs < 1) throw new SamlError("config", "pollIntervalMs must be at least 1 millisecond, not " + pollIntervalMs);
+        this.pollIntervalMs = pollIntervalMs;
+        return this;
+    }
     public SignalsReceiver maxEvents(int maxEvents) { this.maxEvents = maxEvents; return this; }
     public SignalsReceiver log(Log log) { this.log = log; return this; }
     /** The embedded PEP. Policy events are wired when {@link #start()} runs, and only when it wants them. */
@@ -222,13 +227,17 @@ public final class SignalsReceiver {
             reportPepStream(true);
             mine.complete(result);
             return result;
-        } catch (RuntimeException | Error err) {
-            // An Error too: a caller waiting on this poll gets an error, never a hang or false.
+        } catch (Throwable err) {
+            // Anything at all, an Error or a checked exception thrown where none is declared
+            // included: a caller waiting on this poll gets an error, never a hang or false.
             Caught.error(err);
-            reportPepStream(false);
             mine.completeExceptionally(err);
-            throw err;
+            reportPepStream(false);
+            if (err instanceof RuntimeException runtime) throw runtime;
+            if (err instanceof Error error) throw error;
+            throw new SamlError("ssf", "the poll failed: " + err, err);
         } finally {
+            if (!mine.isDone()) mine.completeExceptionally(new SamlError("ssf", "the poll ended without a result"));
             synchronized (gate) { inflight = null; }
         }
     }
@@ -259,7 +268,7 @@ public final class SignalsReceiver {
             // the loop backs off and continues rather than ending with nothing reported.
             Caught.warn(err);
             log.warn("ssf: poll-failed: " + err);
-            delay = Math.min(pollIntervalMs * 4L, 60_000L);
+            delay = Math.max(1000L, Math.min(pollIntervalMs * 4L, 60_000L));
         }
         synchronized (lifecycle) {
             if (!running || chain != generation) return;

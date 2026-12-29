@@ -221,6 +221,62 @@ class ConcurrencySignalsTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneaky(Throwable err) throws T {
+        throw (T) err;
+    }
+
+    /**
+     * A checked exception thrown where none is declared (as a handler written in another JVM
+     * language can), here from the headers supplier while a poll runs: every caller of
+     * pollOnce() gets an error, and none waits forever.
+     */
+    @Test
+    void aPollThatFailsWithAnUndeclaredCheckedExceptionFailsEveryCaller() throws Exception {
+        Transmitter own = Transmitter.start();
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            java.util.concurrent.atomic.AtomicBoolean failing = new java.util.concurrent.atomic.AtomicBoolean();
+            SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> { })
+                .headers(() -> {
+                    if (failing.get()) {
+                        spin(100_000_000L);
+                        throw ConcurrencySignalsTest.<RuntimeException>sneaky(new java.io.IOException("an IOException nobody declared"));
+                    }
+                    return Map.of();
+                }).pollIntervalMs(60_000).log(quiet());
+            receiver.start();
+            receiver.stop();
+            failing.set(true);
+            CyclicBarrier barrier = new CyclicBarrier(4);
+            List<Future<Boolean>> all = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                all.add(pool.submit(() -> {
+                    await(barrier);
+                    return receiver.pollOnce();
+                }));
+            }
+            for (Future<Boolean> future : all) {
+                java.util.concurrent.ExecutionException failed = org.junit.jupiter.api.Assertions.assertThrows(
+                    java.util.concurrent.ExecutionException.class, () -> future.get(30, java.util.concurrent.TimeUnit.SECONDS));
+                assertTrue(failed.getCause() instanceof com.iyasec.saml.SamlError, String.valueOf(failed.getCause()));
+            }
+        } finally {
+            pool.shutdownNow();
+            own.server.stop(0);
+        }
+    }
+
+    @Test
+    void aPollIntervalBelowOneMillisecondIsRefused() {
+        for (int interval : new int[] {0, -1, Integer.MIN_VALUE}) {
+            com.iyasec.saml.SamlError refused = org.junit.jupiter.api.Assertions.assertThrows(com.iyasec.saml.SamlError.class,
+                () -> new SignalsReceiver(stub.url, (ids, event) -> { }).pollIntervalMs(interval), String.valueOf(interval));
+            assertEquals("config", refused.code);
+        }
+        new SignalsReceiver(stub.url, (ids, event) -> { }).pollIntervalMs(1);
+    }
+
     /** A session-revoked event for alice, while alice and bob are signed in, ends alice's sessions only. */
     @Test
     void aRevocationForOneUserEndsOnlyTheirSessions() throws Exception {

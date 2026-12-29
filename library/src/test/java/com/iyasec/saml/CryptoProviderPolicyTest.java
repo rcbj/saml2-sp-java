@@ -165,6 +165,20 @@ class CryptoProviderPolicyTest {
         for (int index = extras.getLength() - 1; index >= 0; index--) extras.item(index).getParentNode().removeChild(extras.item(index));
     }
 
+    /** What Santuario alone unwraps, with none of this library's checks. */
+    private static byte[] santuarioUnwrap(Element encryptedKey, java.security.PrivateKey key, String contentAlg) throws Exception {
+        org.apache.xml.security.encryption.XMLCipher cipher = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        cipher.init(org.apache.xml.security.encryption.XMLCipher.UNWRAP_MODE, key);
+        return cipher.decryptKey(cipher.loadEncryptedKey(encryptedKey.getOwnerDocument(), encryptedKey), contentAlg).getEncoded();
+    }
+
+    /** What Santuario alone decrypts, with none of this library's checks. */
+    private static String santuarioDecrypt(Element encryptedData, byte[] key) throws Exception {
+        org.apache.xml.security.encryption.XMLCipher cipher = org.apache.xml.security.encryption.XMLCipher.getInstance();
+        cipher.init(org.apache.xml.security.encryption.XMLCipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"));
+        return new String(cipher.decryptToByteArray(encryptedData), StandardCharsets.UTF_8);
+    }
+
     /** SantuarioXmlProvider called directly: the structure, the OAEP parameters and the RSA key size. */
     @Test
     void santuarioDecryptionCalledDirectlyRepeatsThePolicy() throws Exception {
@@ -176,14 +190,19 @@ class CryptoProviderPolicyTest {
         String real = "<real/>";
         // A second wrapped key inside the EncryptedKey: refused, where the clean key unwraps.
         Element keyDecoy = Xml.parse(TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), "key", real, "<decoy/>"), "test").getDocumentElement();
+        byte[] decoyKey = santuarioUnwrap(first(keyDecoy, "EncryptedKey"), jdk, gcm);
+        assertEquals(32, decoyKey.length, "control: Santuario alone unwraps the decoy");
         SamlError structure = assertThrows(SamlError.class,
             () -> SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null));
         assertEquals(XmlEncryption.FAILED, structure.getMessage());
         removeDecoys(keyDecoy);
-        assertEquals(32, SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null).length, "control");
+        byte[] realKey = SantuarioXmlProvider.INSTANCE.contentKey(first(keyDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null);
+        assertEquals(32, realKey.length, "control");
+        assertFalse(java.util.Arrays.equals(realKey, decoyKey), "control: what Santuario alone unwrapped was the decoy's key");
         // A CBC decoy in the EncryptedData: refused, where the same content key decrypts the clean element.
         Element contentDecoy = Xml.parse(TestXmlEnc.rsaOaepWithDecoy(rsa.subjectPublicKeyInfo(), "content", real, "<decoy/>"), "test").getDocumentElement();
         byte[] cek = SantuarioXmlProvider.INSTANCE.contentKey(first(contentDecoy, "EncryptedKey"), oaep, gcm, 32, jdk, null);
+        assertEquals("<decoy/>", santuarioDecrypt(first(contentDecoy, "EncryptedData"), cek), "control: Santuario alone decrypts the decoy");
         SamlError content = assertThrows(SamlError.class,
             () -> SantuarioXmlProvider.INSTANCE.decryptContent(first(contentDecoy, "EncryptedData"), gcm, cek));
         assertEquals(XmlEncryption.FAILED, content.getMessage());

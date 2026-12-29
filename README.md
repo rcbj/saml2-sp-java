@@ -131,7 +131,7 @@ One `ServiceProvider`, one `MemoryReplayCache`, one `MemorySessionIndex` and one
 
 Not shared, or set up before sharing:
 
-- The `SignalsReceiver` builder setters (`tls`, `headers`, `eventsRequested`, `endOn`, `sessionIndex`, `subjectAttribute`, `pollIntervalMs`, `pep`, `addSubjects`, `log`, ...) configure it; call them before `start()` and not afterwards. `on(...)` may be called at any time.
+- The `SignalsReceiver` builder setters (`tls`, `headers`, `eventsRequested`, `endOn`, `sessionIndex`, `subjectAttribute`, `pollIntervalMs`, `pep`, `addSubjects`, `log`, ...) configure it; call them before `start()` and not afterwards. `pollIntervalMs` must be at least 1; a failed poll is retried after at least one second. `on(...)` may be called at any time.
 - `SamlLogin`, `LoginRequest`, `LoginOptions` and `SignalEvent` are plain values for one request or one event; do not change one another thread is reading.
 - Your `EndSessions` callback and event handlers run on the receiver's thread (or the thread calling `pollOnce`) while request threads serve pages, so the state they touch must be thread-safe.
 
