@@ -42,7 +42,7 @@ receiver.start();
 
 The receiver lives in `com.iyasec.saml.ssf`. It discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked` and `identifier-changed`.
 
-The session index and the replay cache seal their entries with AES-256-GCM under a random per-process key, key them by HMAC rather than by identifier, end sessions after 24 hours idle or 30 days (`tokenCache.idleTimeoutSec`, `tokenCache.absoluteLifetimeSec`), and accept a shared `CacheStore` with a `CacheKeyProvider` for several processes: **[docs/token-cache.md](docs/token-cache.md)**.
+The session index and the replay cache seal their entries with AES-256-GCM under a random per-process key, key them by HMAC rather than by identifier, end sessions after 30 days (`tokenCache.absoluteLifetimeSec`; an idle timeout, `tokenCache.idleTimeoutSec`, is off unless set), and accept a shared `CacheStore` with a `CacheKeyProvider` for several processes: **[docs/token-cache.md](docs/token-cache.md)**.
 
 With `ssf.clientCertificate` and `ssf.clientKey` (both, or neither), the receiver presents that pair. Without them it presents the service provider's key pair. `ssf.addSubjects` defaults to true: each `track` queues Add Subject, and the last local session for a person queues Remove Subject.
 

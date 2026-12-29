@@ -144,7 +144,7 @@ class TokenCacheTest {
     void lifetimesAreCheckedAtReadAndZeroTurnsOneOff() {
         CacheStore store = new MemoryCacheStore();
         CacheKeyProvider keys = provider();
-        MemorySessionIndex index = new MemorySessionIndex(store, keys);
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).idleTimeoutSec(86_400);
         long now = System.currentTimeMillis();
         long day = 86_400_000L;
         write(store, keys, "L-old", now - 31 * day, now);
@@ -165,10 +165,33 @@ class TokenCacheTest {
         block.put("tokenCache", Map.of("idleTimeoutSec", 0, "absoluteLifetimeSec", 60));
         assertEquals(new Config.TokenCache(0, 60), Config.TokenCache.from(block.get("tokenCache")));
         assertEquals(Config.TokenCache.DEFAULTS, Config.TokenCache.from(null));
-        assertEquals(new Config.TokenCache(86_400, 2_592_000), Config.TokenCache.DEFAULTS);
+        assertEquals(new Config.TokenCache(0, 2_592_000), Config.TokenCache.DEFAULTS);
+        assertEquals(new Config.TokenCache(3600, 2_592_000), Config.TokenCache.from(Map.of("idleTimeoutSec", 3600)));
         assertThrows(SamlError.class, () -> Config.TokenCache.from(Map.of("idleTimeoutSec", -1)));
         assertThrows(SamlError.class, () -> Config.TokenCache.from(Map.of("absoluteLifetimeSec", "1")));
         assertThrows(SamlError.class, () -> Config.TokenCache.from(List.of()));
+    }
+
+    @Test
+    void underTheDefaultsAnUntouchedSessionIsStillRevokedDaysLater() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).lifetimes(null);
+        long now = System.currentTimeMillis();
+        long day = 86_400_000L;
+        String slot = CacheSeal.slot(keys, "saml-session", "L-quiet");
+        String json = "{\"localId\":\"L-quiet\",\"person\":\"p-quiet\",\"idpSession\":\"I-quiet\",\"createdAt\":"
+            + (now - 3 * day) + ",\"lastUsedAt\":" + (now - 3 * day) + "}";
+        store.put("saml-session", slot, CacheSeal.seal(keys, "saml-session", slot, json.getBytes(StandardCharsets.UTF_8)));
+        for (String[] list : new String[][] {{"saml-session-person", "p-quiet"}, {"saml-session-idp", "I-quiet"}}) {
+            String listSlot = CacheSeal.slot(keys, list[0], list[1]);
+            store.put(list[0], listSlot, CacheSeal.seal(keys, list[0], listSlot, Json.stringify(List.of(slot)).getBytes(StandardCharsets.UTF_8)));
+        }
+        assertEquals(List.of("L-quiet"), index.byIdpSession("I-quiet"), "found three days after its last use");
+        assertEquals(List.of("L-quiet"), index.byPerson("p-quiet"));
+        assertEquals("L-quiet", index.take("L-quiet").localId(), "and removed by the revocation");
+        assertFalse(index.contains("L-quiet"));
+        assertEquals(0, store.size("saml-session"));
     }
 
     private static void write(CacheStore store, CacheKeyProvider keys, String id, long created, long used) {

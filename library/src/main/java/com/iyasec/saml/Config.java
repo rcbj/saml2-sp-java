@@ -61,7 +61,9 @@ public final class Config {
         /**
          * {@code tokenCache.idleTimeoutSec} and {@code tokenCache.absoluteLifetimeSec}:
          * the session index's lifetimes, checked at read (docs/token-cache.md).
-         * 86400 and 2592000 unless set; 0 turns that one off.
+         * 0 (off) and 2592000 unless set; 0 turns that one off. The idle
+         * timeout is off unless the block sets it, so a revocation event still
+         * finds a session the application never touches.
          */
         public final TokenCache tokenCache;
 
@@ -109,11 +111,11 @@ public final class Config {
      * The {@code tokenCache} block: the session index's idle timeout and
      * absolute lifetime in seconds, 0 meaning off for that one.
      *
-     * @param idleTimeoutSec how long a session may go unused (default 86400)
+     * @param idleTimeoutSec how long a session may go unused (default 0, off)
      * @param absoluteLifetimeSec how long a session may last (default 2592000)
      */
     public record TokenCache(long idleTimeoutSec, long absoluteLifetimeSec) {
-        public static final long DEFAULT_IDLE_TIMEOUT_SEC = 86_400;
+        public static final long DEFAULT_IDLE_TIMEOUT_SEC = 0;
         public static final long DEFAULT_ABSOLUTE_LIFETIME_SEC = 2_592_000;
         public static final TokenCache DEFAULTS = new TokenCache(DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_ABSOLUTE_LIFETIME_SEC);
 

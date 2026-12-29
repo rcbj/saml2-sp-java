@@ -24,7 +24,8 @@ marked **on** below.
 |---|---|---|
 | Session index entries sealed with AES-256-GCM | **on**: a random 32-byte key made when the index is built, held only in its memory, never exported or printed | `new MemorySessionIndex(store, keyProvider)` for a shared store |
 | Hashed slot keys | **on**: every key is `base64url(HMAC-SHA-256(indexKey, length-prefixed namespace and id))`; plain SHA-256 when an application store has no key provider | the provider's `indexKey()` |
-| Session lifetimes checked at read | **on**: idle 24 hours, absolute 30 days | `tokenCache.idleTimeoutSec` (86400), `tokenCache.absoluteLifetimeSec` (2592000); `0` turns that one off |
+| Absolute session lifetime checked at read | **on**: 30 days | `tokenCache.absoluteLifetimeSec` (2592000); `0` turns it off |
+| Idle timeout checked at read | **off** | `tokenCache.idleTimeoutSec` (default `0`); a number of seconds turns it on |
 | Atomic compare-and-set in the built-in store | **on** (`MemoryCacheStore`, on `ConcurrentHashMap`) | your `CacheStore.compareAndSet` |
 | Removal on Shared Signals events | **on when you configured and started a `SignalsReceiver`**; no receiver, nothing changes | `SignalsReceiver.endOn(...)` |
 | Redaction in `toString` and log lines | **on** | none |
@@ -101,7 +102,7 @@ A session index entry ends when any of these is true, checked when it is read
 - its own `expiresAt` (the application's, or the assertion's
   `SessionNotOnOrAfter`) has passed;
 - `absoluteLifetimeSec` has passed since it was added;
-- `idleTimeoutSec` has passed since it was last used (`contains`, which
+- when the idle timeout is on, `idleTimeoutSec` has passed since it was last used (`contains`, which
   `ServiceProvider.decideSession` calls). The last use is written back at most
   once a minute, by compare-and-set.
 
@@ -112,6 +113,15 @@ An ended entry is deleted and reported as absent. Set the lifetimes with a
 ```json
 { "tokenCache": { "idleTimeoutSec": 3600, "absoluteLifetimeSec": 43200 } }
 ```
+
+**The idle timeout is off by default**, and only an explicit
+`tokenCache.idleTimeoutSec` (or `idleTimeoutSec(long)`) turns it on: the
+index's own default and the configuration's default are both `0`, so
+`lifetimes(sp.config)` with no `tokenCache.idleTimeoutSec` leaves it off. The
+reason is revocation: a session the application never checks with `contains`
+(a background job, an API session) would otherwise vanish after a day of
+quiet, and a later `session-revoked` or `account-disabled` would no longer find
+it to end. The absolute lifetime stays on at 30 days.
 
 The replay cache's entries keep the assertion's own lifetime (its
 `NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion

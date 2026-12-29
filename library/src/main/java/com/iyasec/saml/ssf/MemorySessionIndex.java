@@ -37,7 +37,7 @@ import java.util.Objects;
  * logged. An entry that does not open is deleted and treated as absent.
  *
  * <p>Besides its own {@code expiresAt}, a session ends when it has been idle
- * for {@link #idleTimeoutSec} or has lasted {@link #absoluteLifetimeSec}
+ * for {@link #idleTimeoutSec} (off unless set) or has lasted {@link #absoluteLifetimeSec}
  * (Config's {@code tokenCache} block); both are checked when the entry is
  * read, an ended entry is deleted, and {@link #contains} writes the last
  * use back at most once a minute by compare-and-set. No timer runs.
@@ -105,7 +105,8 @@ public final class MemorySessionIndex {
     /**
      * Seconds a session may go unused before it ends; 0 turns this off.
      *
-     * @param seconds the idle timeout (default 86400)
+     * @param seconds the idle timeout (default 0: off, so a revocation event
+     *                still finds a session the application never touches)
      * @return this index
      */
     public MemorySessionIndex idleTimeoutSec(long seconds) {
