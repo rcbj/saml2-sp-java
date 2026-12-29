@@ -58,13 +58,23 @@ public final class Config {
         public final X509Certificate encryptionCertificate;
         /** Whether AES-CBC encrypted content is accepted (off by default: it has no integrity of its own). */
         public final boolean allowCbcDecryption;
+        /**
+         * {@code tokenCache.idleTimeoutSec} and {@code tokenCache.absoluteLifetimeSec}:
+         * the session index's lifetimes, checked at read (docs/token-cache.md).
+         * 0 (off) and 2592000 unless set; 0 turns that one off. The idle
+         * timeout is off unless the block sets it, so a revocation event still
+         * finds a session the application never touches.
+         */
+        public final TokenCache tokenCache;
 
         Resolved(String entityId, String acsUrl, PrivateKey privateKey, String privateKeyPem, X509Certificate certificate,
                  String certificatePem, String idpMetadata, String requestBinding, String responseBinding, int clockSkewMs,
                  boolean wantAssertionsSigned, boolean wantAssertionsEncrypted, boolean allowUnsolicited, String idpCa,
                  String idpEntityId, String nameIdFormat, Boolean signals, Map<String, Object> pep,
                  String ssfClientCertificate, String ssfClientKey, SpKey signingKey, String signatureAlgorithm,
-                 XmlEncryption.DecryptionKey decryptionKey, X509Certificate encryptionCertificate, boolean allowCbcDecryption) {
+                 XmlEncryption.DecryptionKey decryptionKey, X509Certificate encryptionCertificate, boolean allowCbcDecryption,
+                 TokenCache tokenCache) {
+            this.tokenCache = tokenCache;
             this.signingKey = signingKey;
             this.signatureAlgorithm = signatureAlgorithm;
             this.decryptionKey = decryptionKey;
@@ -94,6 +104,42 @@ public final class Config {
 
         public boolean contains(String key) {
             return "signals".equals(key) && signals != null;
+        }
+    }
+
+    /**
+     * The {@code tokenCache} block: the session index's idle timeout and
+     * absolute lifetime in seconds, 0 meaning off for that one.
+     *
+     * @param idleTimeoutSec how long a session may go unused (default 0, off)
+     * @param absoluteLifetimeSec how long a session may last (default 2592000)
+     */
+    public record TokenCache(long idleTimeoutSec, long absoluteLifetimeSec) {
+        public static final long DEFAULT_IDLE_TIMEOUT_SEC = 0;
+        public static final long DEFAULT_ABSOLUTE_LIFETIME_SEC = 2_592_000;
+        public static final TokenCache DEFAULTS = new TokenCache(DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_ABSOLUTE_LIFETIME_SEC);
+
+        public TokenCache {
+            if (idleTimeoutSec < 0 || absoluteLifetimeSec < 0) {
+                throw new SamlError("config", "tokenCache lifetimes must be 0 (off) or a number of seconds");
+            }
+        }
+
+        static TokenCache from(Object block) {
+            if (block == null) return DEFAULTS;
+            if (!(block instanceof Map<?, ?> map)) throw new SamlError("config", "tokenCache must be an object");
+            return new TokenCache(seconds(map, "idleTimeoutSec", DEFAULT_IDLE_TIMEOUT_SEC),
+                seconds(map, "absoluteLifetimeSec", DEFAULT_ABSOLUTE_LIFETIME_SEC));
+        }
+
+        private static long seconds(Map<?, ?> map, String key, long fallback) {
+            Object raw = map.get(key);
+            if (raw == null) return fallback;
+            if (!(raw instanceof Number number) || raw instanceof Boolean || number.doubleValue() < 0
+                    || number.doubleValue() != Math.rint(number.doubleValue()) || !Double.isFinite(number.doubleValue())) {
+                throw new SamlError("config", "tokenCache." + key + " must be 0 (off) or a whole number of seconds");
+            }
+            return number.longValue();
         }
     }
 
@@ -177,7 +223,8 @@ public final class Config {
             flag(config, "wantAssertionsSigned", true), flag(config, "wantAssertionsEncrypted", false),
             flag(config, "allowUnsolicited", false), idpCa, idpEntityId, nameIdFormat, signals, pep,
             ssfClient == null ? null : ssfClient[0], ssfClient == null ? null : ssfClient[1],
-            signingKey, signatureAlgorithm, decryptionKey, encryptionCertificate, flag(config, "allowCbcDecryption", false)
+            signingKey, signatureAlgorithm, decryptionKey, encryptionCertificate, flag(config, "allowCbcDecryption", false),
+            TokenCache.from(config.get("tokenCache"))
         );
     }
 

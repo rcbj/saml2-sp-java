@@ -46,6 +46,12 @@ public final class Keys {
             var when = certificate.getNotAfter().toInstant().atZone(ZoneOffset.UTC);
             return DateTimeFormatter.ofPattern("MMM dd HH:mm:ss yyyy 'GMT'", Locale.US).format(when).replaceFirst(" 0", "  ");
         }
+
+        /** Names the certificate, never the private key. */
+        @Override
+        public String toString() {
+            return "KeyPair[privateKeyPem=<redacted>, privateKey=<redacted>, certificate=" + certificate.getSubjectX500Principal() + "]";
+        }
     }
 
     /**
@@ -153,7 +159,12 @@ public final class Keys {
         "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "ml-kem-512", "ml-kem-768", "ml-kem-1024");
 
     /** A generated private key (PKCS#8 PEM) and its SubjectPublicKeyInfo (DER). */
-    public record Generated(String privateKeyPem, byte[] subjectPublicKeyInfo) {}
+    public record Generated(String privateKeyPem, byte[] subjectPublicKeyInfo) {
+        @Override
+        public String toString() {
+            return "Generated[privateKeyPem=<redacted>, subjectPublicKeyInfo=" + subjectPublicKeyInfo.length + " bytes]";
+        }
+    }
 
     /**
      * A new key of one of {@link #KEY_TYPES} (RSA is {@code bits} long), made with Bouncy Castle's
