@@ -155,6 +155,14 @@ are freed once they expire, and values with no readable expiry go next. A
 value that is still live is never dropped, so a replay inside its window is
 always refused.
 
+**The replay decision does not authenticate the expiry prefix.** The cache
+opens the envelope, but whether or not it opens, the value counts until the
+expiry written in front of it. And anyone who can write the store can always
+delete a value. A shared replay store must therefore be trusted for
+integrity: sealing keeps its values confidential and its slots unlinkable to
+assertion IDs, but does not make them tamper-proof. Use a store only this
+service's processes can write.
+
 The replay cache's entries keep the assertion's own lifetime (its
 `NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion
 earlier would let it be replayed. The size bounds (10,000 assertions, 100,000

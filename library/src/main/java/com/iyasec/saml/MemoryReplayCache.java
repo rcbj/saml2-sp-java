@@ -3,6 +3,7 @@
 package com.iyasec.saml;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,7 +30,14 @@ import java.util.List;
  * until its plaintext expiry, a value with no readable expiry records it
  * forever, and an exception from the provider refuses the assertion. The
  * sweep at the bound reads only the plaintext expiry, so values sealed under
- * a key since dropped are freed once they expire. See
+ * a key since dropped are freed once they expire.
+ *
+ * <p>The decision reads the plaintext expiry and does not authenticate it:
+ * the envelope is opened, but a value whose envelope does not open still
+ * counts until the expiry in front of it. Anyone who can write the store can
+ * also delete a value outright, so a store several processes share must be
+ * trusted for integrity; sealing keeps its contents confidential and its
+ * slots unlinkable, not tamper-proof. See
  * docs/token-cache.md.
  */
 public final class MemoryReplayCache {
@@ -38,6 +46,7 @@ public final class MemoryReplayCache {
     private final CacheStore store;
     private final CacheKeyProvider keys;
     private final int max;
+    private volatile Clock clock = Clock.systemUTC();
     private static final long NONE = -1;
 
     /** An in-memory cache of at most 10,000 live assertions, keyed under a random per-process key. */
@@ -81,7 +90,7 @@ public final class MemoryReplayCache {
         String slot = CacheSeal.slot(keys, NAMESPACE, assertionId);
         String value = write(slot, expiresAt.toEpochMilli());
         while (true) {
-            long now = Instant.now().toEpochMilli();
+            long now = clock.millis();
             String held = store.get(NAMESPACE, slot);
             if (held != null && until(slot, held) > now) return true;
             if (held == null && store.size(NAMESPACE) >= max) {
@@ -115,6 +124,18 @@ public final class MemoryReplayCache {
             String held = store.get(NAMESPACE, slot);
             if (held != null && prefix(held) == NONE) store.compareAndSet(NAMESPACE, slot, held, null);
         }
+    }
+
+    /**
+     * The clock expiries are compared with (the system clock unless a test
+     * sets another).
+     *
+     * @param clock the clock
+     * @return this cache
+     */
+    MemoryReplayCache clock(Clock clock) {
+        this.clock = clock;
+        return this;
     }
 
     /**

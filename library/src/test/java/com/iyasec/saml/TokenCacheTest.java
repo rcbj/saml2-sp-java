@@ -364,6 +364,13 @@ class TokenCacheTest {
         String sealed = store.get("saml-replay", forged);
         store.put("saml-replay", forged, "1" + sealed.substring(sealed.indexOf('.')));
         assertFalse(behind.checkAndRecord("idp _forged", later), "a changed prefix does not open; the value counts only until it");
+        // The prefix is not authenticated by the decision (docs/token-cache.md): a
+        // value whose envelope does not open still counts until the expiry in front of it.
+        String moved = store.get("saml-replay", forged);
+        store.put("saml-replay", forged, "9" + later.toEpochMilli() + moved.substring(moved.indexOf('.')));
+        assertTrue(behind.checkAndRecord("idp _forged", later), "a later prefix keeps the assertion refused");
+        store.remove("saml-replay", forged);
+        assertFalse(behind.checkAndRecord("idp _forged", later), "and a value removed from the store no longer records it");
         assertFalse(rotated.checkAndRecord("idp _new", later));
         assertTrue(behind.checkAndRecord("idp _new", later), "a value under a kid this process lacks refuses");
         assertTrue(rotated.checkAndRecord("idp _new", later));
@@ -391,18 +398,20 @@ class TokenCacheTest {
     }
 
     @Test
-    void valuesUnderADroppedKeyAreSweptOnceTheyExpire() throws InterruptedException {
+    void valuesUnderADroppedKeyAreSweptOnceTheyExpire() {
         Map<String, byte[]> all = Map.of("k1", key(), "k2", key());
         byte[] index = key();
         CacheStore store = new MemoryCacheStore();
-        MemoryReplayCache before = new MemoryReplayCache(store, rotation(all, index, "k1", "k1"), 4);
-        Instant soon = Instant.now().plusMillis(150);
+        ManualClock clock = new ManualClock(Instant.now());
+        MemoryReplayCache before = new MemoryReplayCache(store, rotation(all, index, "k1", "k1"), 4).clock(clock);
+        Instant soon = clock.instant().plusSeconds(60);
         for (String id : List.of("idp _s1", "idp _s2", "idp _s3")) assertFalse(before.checkAndRecord(id, soon));
         store.put("saml-replay", "foreign-slot", "not a value this cache wrote");
-        MemoryReplayCache after = new MemoryReplayCache(store, rotation(all, index, "k2", "k2"), 4);
-        assertTrue(after.checkAndRecord("idp _s1", Instant.now().plusSeconds(300)), "inside its window, still refused without the key");
-        Thread.sleep(250);
-        Instant later = Instant.now().plusSeconds(300);
+        MemoryReplayCache after = new MemoryReplayCache(store, rotation(all, index, "k2", "k2"), 4).clock(clock);
+        clock.advance(59_999);
+        assertTrue(after.checkAndRecord("idp _s1", clock.instant().plusSeconds(300)), "inside its window, still refused without the key");
+        clock.advance(1);
+        Instant later = clock.instant().plusSeconds(300);
         assertFalse(after.checkAndRecord("idp _n1", later), "the sweep freed the expired values it cannot open");
         assertTrue(store.size("saml-replay") <= 4);
         assertFalse(after.checkAndRecord("idp _n2", later));
@@ -411,6 +420,39 @@ class TokenCacheTest {
         assertTrue(after.checkAndRecord("idp _n1", later), "a replay inside the window is refused");
         assertTrue(after.checkAndRecord("idp _n4", later));
         assertThrows(IllegalStateException.class, () -> after.checkAndRecord("idp _n5", later), "live values are never dropped");
+    }
+
+    /** A clock a test moves by hand. */
+    private static final class ManualClock extends java.time.Clock {
+        private final java.util.concurrent.atomic.AtomicLong millis;
+
+        ManualClock(Instant start) {
+            this.millis = new java.util.concurrent.atomic.AtomicLong(start.toEpochMilli());
+        }
+
+        void advance(long ms) {
+            millis.addAndGet(ms);
+        }
+
+        @Override
+        public java.time.ZoneId getZone() {
+            return java.time.ZoneOffset.UTC;
+        }
+
+        @Override
+        public java.time.Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public long millis() {
+            return millis.get();
+        }
+
+        @Override
+        public Instant instant() {
+            return Instant.ofEpochMilli(millis.get());
+        }
     }
 
     @Test
