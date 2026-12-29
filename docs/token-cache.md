@@ -64,7 +64,7 @@ the application has to handle.
 
 | Namespace | Slot of | Holds | Sealed |
 |---|---|---|---|
-| `saml-replay` | the identity provider's entityID, a space and the assertion ID | the time until which it must be remembered (epoch ms) | no: it holds only an expiry |
+| `saml-replay` | the identity provider's entityID, a space and the assertion ID | the time until which it must be remembered (epoch ms) | yes, when a provider is configured (always for the built-in store) |
 | `saml-session` | the local session id | the local id, person, address, identity-provider `SessionIndex`, `expiresAt`, `createdAt`, `lastUsedAt` | yes |
 | `saml-session-person`, `saml-session-email`, `saml-session-idp` | the person, the lower-cased address, the `SessionIndex` | the list of session slots | yes |
 
@@ -142,6 +142,12 @@ At the size bound a new session evicts the oldest session slots through
 `CacheStore.oldest` (insertion order, which carries no identifier), opening
 only the entry it evicts. A store whose `oldest` returns null (the default)
 keeps no order and is not evicted by the index; bound it in the store.
+
+**The replay cache fails closed.** A value it cannot read as one it wrote
+(one that does not open, one under a kid the provider lacks, one that does not
+parse) counts as recorded: the assertion is refused and the value is never
+overwritten or swept. An exception from the provider refuses the assertion
+with `SamlError`.
 
 The replay cache's entries keep the assertion's own lifetime (its
 `NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion

@@ -159,6 +159,11 @@ public final class MemorySessionIndex {
             if (store.compareAndSet(SESSIONS, slot, held, write(SESSIONS, slot, next.json()))) break;
         }
         if (replaced != null && replaced != UNREADABLE) unindex(replaced.session, slot, lowered);
+        // Again after the write: a find() that pruned this slot while the
+        // session was still absent has unlisted it. Listing is idempotent.
+        index(BY_PERSON, lowered.person, slot);
+        index(BY_EMAIL, lowered.email, slot);
+        index(BY_IDP, lowered.idpSession, slot);
     }
 
     public void remove(String localId) {
@@ -220,8 +225,10 @@ public final class MemorySessionIndex {
 
     /**
      * The live sessions a list names. A listed slot whose session is absent is
-     * NOT pruned here: add() lists a session before writing it, so absent may
-     * mean "being added". take(), expiry and eviction unlist what they remove.
+     * pruned from the list (a list this process cannot open is left alone).
+     * add() lists a session before writing it, so absent may mean "being
+     * added": after pruning, a slot whose session has appeared meanwhile is
+     * listed again, so a concurrent sign-in is never left unlisted.
      */
     private List<String> find(String namespace, String value, java.util.function.Predicate<Tracked> match) {
         String listSlot = slot(namespace, value);
@@ -229,10 +236,19 @@ public final class MemorySessionIndex {
         List<String> out = new ArrayList<>();
         List<String> listed = list(namespace, listSlot, store.get(namespace, listSlot));
         if (listed == null) return out;
+        List<String> absent = new ArrayList<>();
         for (String slot : listed) {
             String held = store.get(SESSIONS, slot);
-            Entry entry = held == null ? null : live(slot, held, now);
+            if (held == null) {
+                absent.add(slot);
+                continue;
+            }
+            Entry entry = live(slot, held, now);
             if (entry != null && match.test(entry.session)) out.add(entry.session.localId);
+        }
+        for (String slot : absent) {
+            unlist(namespace, value, slot);
+            if (store.get(SESSIONS, slot) != null) index(namespace, value, slot);
         }
         return out;
     }

@@ -344,6 +344,63 @@ class TokenCacheTest {
     }
 
     @Test
+    void aReplayValueTheCacheCannotReadRefusesTheAssertion() {
+        Map<String, byte[]> all = Map.of("k1", key(), "k2", key());
+        byte[] index = key();
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider behindKeys = rotation(all, index, "k1", "k1");
+        MemoryReplayCache rotated = new MemoryReplayCache(store, rotation(all, index, "k2", "k1", "k2"));
+        MemoryReplayCache behind = new MemoryReplayCache(store, behindKeys);
+        Instant later = Instant.now().plusSeconds(300);
+        String corrupt = CacheSeal.slot(behindKeys, "saml-replay", "idp _corrupt");
+        store.put("saml-replay", corrupt, "not a value this cache wrote");
+        assertTrue(behind.checkAndRecord("idp _corrupt", later), "a corrupt value refuses");
+        assertEquals("not a value this cache wrote", store.get("saml-replay", corrupt), "and is not overwritten");
+        String bare = CacheSeal.slot(behindKeys, "saml-replay", "idp _bare");
+        store.put("saml-replay", bare, "0");
+        assertTrue(behind.checkAndRecord("idp _bare", later), "an unsealed expiry under a configured key refuses");
+        assertFalse(rotated.checkAndRecord("idp _new", later));
+        assertTrue(behind.checkAndRecord("idp _new", later), "a value under a kid this process lacks refuses");
+        assertTrue(rotated.checkAndRecord("idp _new", later));
+        CacheKeyProvider down = new CacheKeyProvider() {
+            public CacheKey current() { return behindKeys.current(); }
+            public javax.crypto.SecretKey byId(String kid) { throw new IllegalStateException("key service unavailable"); }
+            public javax.crypto.SecretKey indexKey() { return behindKeys.indexKey(); }
+        };
+        MemoryReplayCache outage = new MemoryReplayCache(store, down);
+        String before = dump(store, "saml-replay");
+        assertThrows(SamlError.class, () -> outage.checkAndRecord("idp _new", later), "a provider error refuses");
+        assertEquals(before, dump(store, "saml-replay"));
+        CacheStore plain = new CacheStore() {
+            final Map<String, String> map = new ConcurrentHashMap<>();
+            public String get(String namespace, String slot) { return map.get(namespace + "/" + slot); }
+            public void put(String namespace, String slot, String value) { map.put(namespace + "/" + slot, value); }
+            public void remove(String namespace, String slot) { map.remove(namespace + "/" + slot); }
+            public List<String> slots(String namespace) { return new ArrayList<>(map.keySet()); }
+        };
+        MemoryReplayCache unsealed = new MemoryReplayCache(plain, null);
+        plain.put("saml-replay", CacheSeal.slot(null, "saml-replay", "idp _x"), "{\"v\":1}");
+        assertTrue(unsealed.checkAndRecord("idp _x", later), "without a key, a value that does not parse refuses too");
+        assertFalse(unsealed.checkAndRecord("idp _y", later));
+        assertTrue(unsealed.checkAndRecord("idp _y", later));
+    }
+
+    @Test
+    void aListedSessionThatIsGoneIsPrunedFromItsList() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys);
+        index.add(new MemorySessionIndex.Tracked("L-gone", "p-prune", null, null, null));
+        index.add(new MemorySessionIndex.Tracked("L-here", "p-prune", null, null, null));
+        store.remove("saml-session", CacheSeal.slot(keys, "saml-session", "L-gone"));
+        assertEquals(List.of("L-here"), index.byPerson("p-prune"));
+        String listSlot = CacheSeal.slot(keys, "saml-session-person", "p-prune");
+        String list = new String(CacheSeal.open(keys, "saml-session-person", listSlot, store.get("saml-session-person", listSlot)).plaintext(),
+            StandardCharsets.UTF_8);
+        assertEquals(Json.stringify(List.of(CacheSeal.slot(keys, "saml-session", "L-here"))), list);
+    }
+
+    @Test
     void theIndexEvictsTheOldestAtItsBound() throws InterruptedException {
         MemorySessionIndex index = new MemorySessionIndex(3);
         for (String id : List.of("A", "B", "C", "D")) {

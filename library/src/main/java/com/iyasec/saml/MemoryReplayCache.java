@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Arrays;
 
 /**
  * Remembers which assertions have been accepted, so none is accepted twice.
@@ -16,7 +18,15 @@ import java.time.Instant;
  * replayed. Recording is one {@link CacheStore#compareAndSet}, so of two
  * callers presenting the same assertion at once exactly one is accepted,
  * in this process or, over a shared store that implements it atomically,
- * in several. See docs/token-cache.md.
+ * in several.
+ *
+ * <p>The value is sealed ({@link CacheSeal}) when a provider is configured.
+ * A value this cache cannot read as one it wrote (one that does not open,
+ * one under a kid the provider lacks, one that does not parse) counts as
+ * recorded until the end of time: the assertion is refused and the value is
+ * never overwritten, so a corrupt or foreign value can only refuse, never
+ * admit. An exception from the provider refuses the assertion too. See
+ * docs/token-cache.md.
  */
 public final class MemoryReplayCache {
     static final String NAMESPACE = "saml-replay";
@@ -64,11 +74,11 @@ public final class MemoryReplayCache {
      */
     public boolean checkAndRecord(String assertionId, Instant expiresAt) {
         String slot = CacheSeal.slot(keys, NAMESPACE, assertionId);
-        String value = Long.toString(expiresAt.toEpochMilli());
+        String value = write(slot, Long.toString(expiresAt.toEpochMilli()));
         while (true) {
             long now = Instant.now().toEpochMilli();
             String held = store.get(NAMESPACE, slot);
-            if (held != null && until(held) > now) return true;
+            if (held != null && until(slot, held) > now) return true;
             if (held == null && store.size(NAMESPACE) >= max) {
                 sweep(now);
                 if (store.size(NAMESPACE) >= max) {
@@ -82,18 +92,50 @@ public final class MemoryReplayCache {
     private void sweep(long now) {
         for (String slot : store.slots(NAMESPACE)) {
             String held = store.get(NAMESPACE, slot);
-            if (held != null && until(held) <= now) store.compareAndSet(NAMESPACE, slot, held, null);
+            if (held != null && until(slot, held) <= now) store.compareAndSet(NAMESPACE, slot, held, null);
         }
     }
 
-    private static long until(String held) {
+    private String write(String slot, String expiry) {
+        if (keys == null) return expiry;
+        byte[] plain = expiry.getBytes(StandardCharsets.UTF_8);
         try {
-            return Long.parseLong(held);
+            return CacheSeal.seal(keys, NAMESPACE, slot, plain);
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            throw new SamlError("replay", "the replay cache's key provider failed; the assertion is refused", err);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /**
+     * Until when {@code held} records its assertion. Anything this cache
+     * cannot read as a value it wrote is {@link Long#MAX_VALUE}: recorded, so
+     * refused, and never swept or replaced.
+     */
+    private long until(String slot, String held) {
+        String text = held;
+        if (keys != null) {
+            CacheSeal.Opened opened;
+            try {
+                opened = CacheSeal.open(keys, NAMESPACE, slot, held);
+            } catch (RuntimeException err) {
+                Caught.error(err);
+                throw new SamlError("replay", "the replay cache's key provider failed; the assertion is refused", err);
+            }
+            if (opened.status() != CacheSeal.Opened.Status.OPENED) return Long.MAX_VALUE;
+            byte[] plain = opened.plaintext();
+            text = new String(plain, StandardCharsets.UTF_8);
+            Arrays.fill(plain, (byte) 0);
+        }
+        try {
+            return Long.parseLong(text);
         } catch (NumberFormatException err) {
-            // Not a value this cache wrote: treat it as expired, so the
-            // compare-and-set that follows replaces it.
+            // Not a value this cache wrote: it counts as recorded, so the
+            // assertion is refused rather than the value overwritten.
             Caught.warn(err);
-            return Long.MIN_VALUE;
+            return Long.MAX_VALUE;
         }
     }
 
