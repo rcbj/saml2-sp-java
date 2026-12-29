@@ -33,7 +33,7 @@ public final class MemoryReplayCache {
      *
      * @param max the bound checked at insert
      */
-    public MemoryReplayCache(int max) { this(new MemoryCacheStore(), CacheKeyProvider.random(), max); }
+    public MemoryReplayCache(int max) { this(new MemoryCacheStore(), null, max); }
 
     /**
      * A cache over the application's store, for several processes that
@@ -53,7 +53,7 @@ public final class MemoryReplayCache {
     public MemoryReplayCache(CacheStore store, CacheKeyProvider keys, int max) {
         if (store == null) throw new SamlError("config", "the replay cache needs a store");
         this.store = store;
-        this.keys = keys == null && store instanceof MemoryCacheStore ? CacheKeyProvider.random() : keys;
+        this.keys = keys == null && store instanceof MemoryCacheStore memory ? memory.keyProvider() : keys;
         this.max = max;
     }
 

@@ -15,7 +15,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,11 +29,13 @@ import java.util.Objects;
  * address and the identity provider's SessionIndex each have a secondary
  * entry at their own slot, listing the session slots. Every entry is
  * sealed with AES-256-GCM ({@link CacheSeal}) under a {@link
- * CacheKeyProvider}: by default a {@link MemoryCacheStore} and a random key
- * made when this index is built and held only in its memory. An
+ * CacheKeyProvider}: by default a {@link MemoryCacheStore} and the random key
+ * it holds ({@link MemoryCacheStore#keyProvider()}), only in memory. An
  * application's shared store is used with the provider it gives; without
  * one its entries are plaintext JSON, slots are SHA-256, and one warning is
- * logged. An entry that does not open is deleted and treated as absent.
+ * logged. An entry that does not open under a key the provider holds is
+ * deleted and treated as absent; one sealed under a kid the provider lacks is
+ * kept (another process rotated first) and treated as absent here.
  *
  * <p>Besides its own {@code expiresAt}, a session ends when it has been idle
  * for {@link #idleTimeoutSec} (off unless set) or has lasted {@link #absoluteLifetimeSec}
@@ -73,7 +74,7 @@ public final class MemorySessionIndex {
      *
      * @param max the bound checked at insert
      */
-    public MemorySessionIndex(int max) { this(new MemoryCacheStore(), CacheKeyProvider.random(), max); }
+    public MemorySessionIndex(int max) { this(new MemoryCacheStore(), null, max); }
 
     /**
      * An index over the application's store.
@@ -93,7 +94,9 @@ public final class MemorySessionIndex {
     public MemorySessionIndex(CacheStore store, CacheKeyProvider keys, int max) {
         if (store == null) throw new SamlError("config", "the session index needs a store");
         this.store = store;
-        if (keys == null && store instanceof MemoryCacheStore) keys = CacheKeyProvider.random();
+        // The built-in store's own random provider: every cache over one
+        // MemoryCacheStore reads every other's entries.
+        if (keys == null && store instanceof MemoryCacheStore memory) keys = memory.keyProvider();
         this.keys = keys;
         this.max = max;
         if (keys == null) {
@@ -143,24 +146,30 @@ public final class MemorySessionIndex {
         String slot = slot(SESSIONS, lowered.localId);
         long now = Instant.now().toEpochMilli();
         Entry next = new Entry(lowered, now, now);
+        // The lists first, then the session: a revocation that can read the
+        // session can also find it through every list it belongs to.
+        index(BY_PERSON, lowered.person, slot);
+        index(BY_EMAIL, lowered.email, slot);
+        index(BY_IDP, lowered.idpSession, slot);
         Entry replaced;
         while (true) {
             String held = store.get(SESSIONS, slot);
             replaced = held == null ? null : open(SESSIONS, slot, held);
-            if (held == null && store.size(SESSIONS) >= max) makeRoom(now);
+            if (held == null) makeRoom();
             if (store.compareAndSet(SESSIONS, slot, held, write(SESSIONS, slot, next.json()))) break;
         }
-        if (replaced != null) unindex(replaced.session, slot, lowered);
-        index(BY_PERSON, lowered.person, slot);
-        index(BY_EMAIL, lowered.email, slot);
-        index(BY_IDP, lowered.idpSession, slot);
+        if (replaced != null && replaced != UNREADABLE) unindex(replaced.session, slot, lowered);
     }
 
     public void remove(String localId) {
         take(localId);
     }
 
-    /** Removes {@code localId} and returns it, even when it has already expired. */
+    /**
+     * Removes {@code localId} and returns it, even when it has already
+     * expired. An entry sealed under a key this process does not hold is
+     * removed too (this is a sign-out), and null is returned.
+     */
     public Tracked take(String localId) {
         if (localId == null) return null;
         String slot = slot(SESSIONS, localId);
@@ -169,7 +178,7 @@ public final class MemorySessionIndex {
             if (held == null) return null;
             Entry entry = open(SESSIONS, slot, held);
             if (store.compareAndSet(SESSIONS, slot, held, null)) {
-                if (entry == null) return null;
+                if (entry == null || entry == UNREADABLE) return null;
                 unindex(entry.session, slot, null);
                 return entry.session;
             }
@@ -209,44 +218,56 @@ public final class MemorySessionIndex {
         return idpSession == null ? List.of() : find(BY_IDP, idpSession, found -> idpSession.equals(found.idpSession));
     }
 
+    /**
+     * The live sessions a list names. A listed slot whose session is absent is
+     * NOT pruned here: add() lists a session before writing it, so absent may
+     * mean "being added". take(), expiry and eviction unlist what they remove.
+     */
     private List<String> find(String namespace, String value, java.util.function.Predicate<Tracked> match) {
         String listSlot = slot(namespace, value);
         long now = Instant.now().toEpochMilli();
         List<String> out = new ArrayList<>();
-        List<String> stale = new ArrayList<>();
-        for (String slot : list(namespace, listSlot, store.get(namespace, listSlot))) {
+        List<String> listed = list(namespace, listSlot, store.get(namespace, listSlot));
+        if (listed == null) return out;
+        for (String slot : listed) {
             String held = store.get(SESSIONS, slot);
             Entry entry = held == null ? null : live(slot, held, now);
             if (entry != null && match.test(entry.session)) out.add(entry.session.localId);
-            else if (entry == null) stale.add(slot);
         }
-        for (String slot : stale) unlist(namespace, value, slot);
         return out;
     }
 
-    /** The entry if it opens and has not ended; otherwise it is deleted and this is null. */
+    /**
+     * The entry if it opens and has not ended. One that ended is deleted; one
+     * that did not open is deleted by {@link #open}; one sealed under a key
+     * this process lacks is kept. All three are null here.
+     */
     private Entry live(String slot, String held, long now) {
         Entry entry = open(SESSIONS, slot, held);
-        boolean ended = entry == null
-            || (entry.session.expiresAt != null && entry.session.expiresAt.toEpochMilli() <= now)
+        if (entry == null || entry == UNREADABLE) return null;
+        boolean ended = (entry.session.expiresAt != null && entry.session.expiresAt.toEpochMilli() <= now)
             || (absoluteMs > 0 && now - entry.createdAt >= absoluteMs)
             || (idleMs > 0 && now - entry.lastUsedAt >= idleMs);
         if (!ended) return entry;
-        if (store.compareAndSet(SESSIONS, slot, held, null) && entry != null) unindex(entry.session, slot, null);
+        if (store.compareAndSet(SESSIONS, slot, held, null)) unindex(entry.session, slot, null);
         return null;
     }
 
-    private void makeRoom(long now) {
-        List<Entry> alive = new ArrayList<>();
-        for (String slot : store.slots(SESSIONS)) {
-            String held = store.get(SESSIONS, slot);
-            Entry entry = held == null ? null : live(slot, held, now);
-            if (entry != null) alive.add(entry);
-        }
-        alive.sort(Comparator.comparingLong(entry -> entry.createdAt));
-        for (Entry oldest : alive) {
-            if (store.size(SESSIONS) < max) break;
-            take(oldest.session.localId);
+    /**
+     * At the bound, evicts the store's oldest session slots ({@link
+     * CacheStore#oldest}), opening only the entry evicted. A store that keeps
+     * no order returns null and bounds itself.
+     */
+    private void makeRoom() {
+        for (int tries = 0; tries < 64 && store.size(SESSIONS) >= max; tries++) {
+            String oldest = store.oldest(SESSIONS);
+            if (oldest == null) return;
+            String held = store.get(SESSIONS, oldest);
+            if (held == null) continue;
+            Entry entry = open(SESSIONS, oldest, held);
+            if (store.compareAndSet(SESSIONS, oldest, held, null) && entry != null && entry != UNREADABLE) {
+                unindex(entry.session, oldest, null);
+            }
         }
     }
 
@@ -256,6 +277,12 @@ public final class MemorySessionIndex {
         while (true) {
             String held = store.get(namespace, listSlot);
             List<String> slots = list(namespace, listSlot, held);
+            if (slots == null) {
+                // Sealed under a key this process lacks: rewriting the list
+                // would drop the sessions it names. Give every process the
+                // new key before any process makes it current.
+                throw new SamlError("session", "the session index is sealed under a key this process does not hold");
+            }
             if (slots.contains(sessionSlot)) return;
             slots.add(sessionSlot);
             if (store.compareAndSet(namespace, listSlot, held, write(namespace, listSlot, Json.stringify(slots)))) return;
@@ -269,6 +296,7 @@ public final class MemorySessionIndex {
             String held = store.get(namespace, listSlot);
             if (held == null) return;
             List<String> slots = list(namespace, listSlot, held);
+            if (slots == null) return;
             if (!slots.remove(sessionSlot) && !slots.isEmpty()) return;
             String next = slots.isEmpty() ? null : write(namespace, listSlot, Json.stringify(slots));
             if (store.compareAndSet(namespace, listSlot, held, next)) return;
@@ -296,29 +324,45 @@ public final class MemorySessionIndex {
         }
     }
 
-    private String read(String namespace, String slot, String held) {
-        if (held == null) return null;
-        if (keys == null) return held;
-        byte[] plain = CacheSeal.open(keys, namespace, slot, held);
-        if (plain == null) return null;
+    /** An entry's plaintext, or null when it did not open; {@link #NO_KEY} when this process lacks its key. */
+    private record Plain(String json, boolean noKey) {}
+
+    private static final Plain NO_KEY = new Plain(null, true);
+    private static final Plain NOT_OPENED = new Plain(null, false);
+
+    private Plain read(String namespace, String slot, String held) {
+        if (held == null) return NOT_OPENED;
+        if (keys == null) return new Plain(held, false);
+        CacheSeal.Opened opened = CacheSeal.open(keys, namespace, slot, held);
+        if (opened.status() == CacheSeal.Opened.Status.NO_KEY) return NO_KEY;
+        if (opened.status() != CacheSeal.Opened.Status.OPENED) return NOT_OPENED;
+        byte[] plain = opened.plaintext();
         try {
-            return new String(plain, StandardCharsets.UTF_8);
+            return new Plain(new String(plain, StandardCharsets.UTF_8), false);
         } finally {
             Arrays.fill(plain, (byte) 0);
         }
     }
 
+    /**
+     * The entry; {@link #UNREADABLE} (kept) when this process lacks its key;
+     * null, after deleting it, when it does not open or parse.
+     */
     private Entry open(String namespace, String slot, String held) {
-        String json = read(namespace, slot, held);
-        Entry entry = json == null ? null : Entry.parse(json);
+        Plain plain = read(namespace, slot, held);
+        if (plain.noKey()) return UNREADABLE;
+        Entry entry = plain.json() == null ? null : Entry.parse(plain.json());
         if (entry == null) store.compareAndSet(namespace, slot, held, null);
         return entry;
     }
 
+    /** The slots a list holds; null (kept) when this process lacks its key; empty, after deleting it, when it does not open. */
     private List<String> list(String namespace, String slot, String held) {
         List<String> out = new ArrayList<>();
         if (held == null) return out;
-        String json = read(namespace, slot, held);
+        Plain plain = read(namespace, slot, held);
+        if (plain.noKey()) return null;
+        String json = plain.json();
         Object parsed = null;
         if (json != null && json.startsWith("[")) {
             try {
@@ -373,6 +417,9 @@ public final class MemorySessionIndex {
             return "Tracked[localId=<redacted>, person=<redacted>, email=<redacted>, idpSession=<redacted>, expiresAt=" + expiresAt + "]";
         }
     }
+
+    /** An entry sealed under a key this process does not hold: kept, and treated as absent. */
+    private static final Entry UNREADABLE = new Entry(null, 0, 0);
 
     /** What a session entry's plaintext holds. */
     private record Entry(Tracked session, long createdAt, long lastUsedAt) {

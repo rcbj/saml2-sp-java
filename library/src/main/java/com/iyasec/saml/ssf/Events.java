@@ -50,11 +50,11 @@ public final class Events {
             EVENT.get("session_revoked"), EVENT.get("credential_change"), EVENT.get("assurance_level_change"),
             EVENT.get("token_claims_change"), EVENT.get("account_disabled"), EVENT.get("account_enabled"),
             EVENT.get("account_purged"), EVENT.get("credential_compromise"), EVENT.get("sessions_revoked"),
-            EVENT.get("account_credential_change_required"), EVENT.get("identifier_changed")
+            EVENT.get("account_credential_change_required")
         );
         DEFAULT_ENDING_EVENTS = List.of(
             EVENT.get("session_revoked"), EVENT.get("account_disabled"), EVENT.get("account_purged"),
-            EVENT.get("credential_compromise"), EVENT.get("sessions_revoked"), EVENT.get("identifier_changed")
+            EVENT.get("credential_compromise"), EVENT.get("sessions_revoked")
         );
     }
 

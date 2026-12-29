@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 
 /** The replay cache's and the session index's store: sealing, slots, lifetimes, atomicity, redaction (docs/token-cache.md). */
 class TokenCacheTest {
+    private static final CacheSeal.Opened.Status INVALID = CacheSeal.Opened.Status.INVALID;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private static byte[] key() {
@@ -57,17 +58,17 @@ class TokenCacheTest {
         CacheKeyProvider keys = provider();
         byte[] plain = "{\"a\":1}".getBytes(StandardCharsets.UTF_8);
         String sealed = CacheSeal.seal(keys, "ns", "slot-1", plain);
-        assertArrayEquals(plain, CacheSeal.open(keys, "ns", "slot-1", sealed));
+        assertArrayEquals(plain, CacheSeal.open(keys, "ns", "slot-1", sealed).plaintext());
         assertNotEquals(sealed, CacheSeal.seal(keys, "ns", "slot-1", plain), "a fresh nonce per write");
-        assertNull(CacheSeal.open(keys, "ns", "slot-2", sealed), "another slot");
-        assertNull(CacheSeal.open(keys, "other", "slot-1", sealed), "another namespace");
-        assertNull(CacheSeal.open(provider(), "ns", "slot-1", sealed), "another key");
-        assertNull(CacheSeal.open(keys, "ns", "slot-1", "{\"a\":1}"), "a plaintext entry");
+        assertEquals(INVALID, CacheSeal.open(keys, "ns", "slot-2", sealed).status(), "another slot");
+        assertEquals(INVALID, CacheSeal.open(keys, "other", "slot-1", sealed).status(), "another namespace");
+        assertEquals(INVALID, CacheSeal.open(provider(), "ns", "slot-1", sealed).status(), "another key");
+        assertEquals(INVALID, CacheSeal.open(keys, "ns", "slot-1", "{\"a\":1}").status(), "a plaintext entry");
         Map<String, Object> parsed = new LinkedHashMap<>(cast(Json.parse(sealed)));
         assertEquals(java.util.Set.of("v", "kid", "nonce", "ct"), parsed.keySet());
         String ct = (String) parsed.get("ct");
         parsed.put("ct", (ct.charAt(0) == 'A' ? "B" : "A") + ct.substring(1));
-        assertNull(CacheSeal.open(keys, "ns", "slot-1", Json.stringify(parsed)), "a changed byte");
+        assertEquals(INVALID, CacheSeal.open(keys, "ns", "slot-1", Json.stringify(parsed)).status(), "a changed byte");
     }
 
     @Test
@@ -137,7 +138,76 @@ class TokenCacheTest {
         assertEquals(List.of(), index.byPerson("p-x"));
         MemorySessionIndex rotated = new MemorySessionIndex(store, provider());
         index.add(new MemorySessionIndex.Tracked("L-y", "p-y", null, null, null));
-        assertFalse(rotated.contains("L-y"), "a provider without the key does not read the entry");
+        assertFalse(rotated.contains("L-y"), "another key under the same kid: the tag fails");
+        assertFalse(index.contains("L-y"), "and the entry is deleted");
+    }
+
+    /** A provider for a process that holds {@code kids} of a shared rotation, sealing with {@code current}. */
+    private static CacheKeyProvider rotation(Map<String, byte[]> all, byte[] index, String current, String... kids) {
+        Map<String, byte[]> held = new LinkedHashMap<>();
+        for (String kid : kids) held.put(kid, all.get(kid));
+        return CacheKeyProvider.of(held, current, index);
+    }
+
+    @Test
+    void aProcessThatLacksTheNewKeyKeepsTheEntriesItCannotOpen() {
+        Map<String, byte[]> all = Map.of("k1", key(), "k2", key());
+        byte[] index = key();
+        CacheStore store = new MemoryCacheStore();
+        MemorySessionIndex rotated = new MemorySessionIndex(store, rotation(all, index, "k2", "k1", "k2"));
+        MemorySessionIndex behind = new MemorySessionIndex(store, rotation(all, index, "k1", "k1"));
+        rotated.add(new MemorySessionIndex.Tracked("L-new", "p-rot", null, "I-new", null));
+        behind.add(new MemorySessionIndex.Tracked("L-old", "p-other", null, "I-old", null));
+        assertEquals(CacheSeal.Opened.Status.NO_KEY,
+            CacheSeal.open(rotation(all, index, "k1", "k1"), "saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"),
+                store.get("saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"))).status());
+        String before = dump(store, SESSION_SPACES);
+        assertFalse(behind.contains("L-new"), "it cannot read it");
+        assertEquals(List.of(), behind.byPerson("p-rot"));
+        assertEquals(List.of(), behind.byIdpSession("I-new"));
+        assertEquals(before, dump(store, SESSION_SPACES), "and deleted nothing");
+        assertTrue(rotated.contains("L-new"), "the process with the key still reads it");
+        assertEquals(List.of("L-new"), rotated.byPerson("p-rot"));
+        assertTrue(rotated.contains("L-old"), "and reads what the other sealed under the old key");
+        assertThrows(SamlError.class, () -> behind.add(new MemorySessionIndex.Tracked("L-2", "p-rot", null, null, null)),
+            "a list it cannot read is not rewritten");
+        assertEquals(List.of("L-new"), rotated.byPerson("p-rot"));
+    }
+
+    @Test
+    void aProviderThatThrowsDeletesNothing() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = provider();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys);
+        index.add(new MemorySessionIndex.Tracked("L-kms", "p-kms", "k@x", "I-kms", null));
+        CacheKeyProvider down = new CacheKeyProvider() {
+            public CacheKey current() { throw new IllegalStateException("key service unavailable"); }
+            public javax.crypto.SecretKey byId(String kid) { throw new IllegalStateException("key service unavailable"); }
+            public javax.crypto.SecretKey indexKey() { return keys.indexKey(); }
+        };
+        MemorySessionIndex outage = new MemorySessionIndex(store, down);
+        String before = dump(store, SESSION_SPACES);
+        assertThrows(IllegalStateException.class, () -> outage.contains("L-kms"));
+        assertThrows(IllegalStateException.class, () -> outage.byPerson("p-kms"));
+        assertThrows(IllegalStateException.class, () -> outage.take("L-kms"));
+        assertEquals(before, dump(store, SESSION_SPACES));
+        assertTrue(index.contains("L-kms"));
+    }
+
+    @Test
+    void cachesOverOneBuiltInStoreShareItsRandomKey() {
+        MemoryCacheStore store = new MemoryCacheStore();
+        MemorySessionIndex first = new MemorySessionIndex(store, null);
+        MemorySessionIndex second = new MemorySessionIndex(store, null);
+        first.add(new MemorySessionIndex.Tracked("L-s", "p-s", null, null, null));
+        assertTrue(second.contains("L-s"));
+        assertEquals(List.of("L-s"), second.byPerson("p-s"));
+        assertTrue(first.toString().contains("sealed=true"));
+        MemoryReplayCache one = new MemoryReplayCache(store, null);
+        MemoryReplayCache two = new MemoryReplayCache(store, null);
+        assertFalse(one.checkAndRecord("idp _a1", Instant.now().plusSeconds(60)));
+        assertTrue(two.checkAndRecord("idp _a1", Instant.now().plusSeconds(60)));
+        assertFalse(store.keyProvider().toString().contains("SecretKeySpec"));
     }
 
     @Test
@@ -155,7 +225,7 @@ class TokenCacheTest {
         assertFalse(index.contains("L-idle"), "past the idle timeout");
         assertTrue(index.contains("L-fresh"));
         Map<String, Object> touched = cast(Json.parse(new String(CacheSeal.open(keys, "saml-session",
-            CacheSeal.slot(keys, "saml-session", "L-fresh"), store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-fresh"))),
+            CacheSeal.slot(keys, "saml-session", "L-fresh"), store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-fresh"))).plaintext(),
             StandardCharsets.UTF_8)));
         assertTrue(((Number) touched.get("lastUsedAt")).longValue() >= now, "the use was written back");
         MemorySessionIndex off = new MemorySessionIndex(store, keys).idleTimeoutSec(0).absoluteLifetimeSec(0);

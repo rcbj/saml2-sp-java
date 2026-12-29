@@ -22,11 +22,11 @@ marked **on** below.
 
 | Protection | Default | Option |
 |---|---|---|
-| Session index entries sealed with AES-256-GCM | **on**: a random 32-byte key made when the index is built, held only in its memory, never exported or printed | `new MemorySessionIndex(store, keyProvider)` for a shared store |
+| Session index entries sealed with AES-256-GCM | **on**: a random 32-byte key made with the `MemoryCacheStore` and held on it, only in memory, never exported or printed; every cache over one built-in store shares it | `new MemorySessionIndex(store, keyProvider)` for a shared store |
 | Hashed slot keys | **on**: every key is `base64url(HMAC-SHA-256(indexKey, length-prefixed namespace and id))`; plain SHA-256 when an application store has no key provider | the provider's `indexKey()` |
 | Absolute session lifetime checked at read | **on**: 30 days | `tokenCache.absoluteLifetimeSec` (2592000); `0` turns it off |
 | Idle timeout checked at read | **off** | `tokenCache.idleTimeoutSec` (default `0`); a number of seconds turns it on |
-| Atomic compare-and-set in the built-in store | **on** (`MemoryCacheStore`, on `ConcurrentHashMap`) | your `CacheStore.compareAndSet` |
+| Atomic compare-and-set in the built-in store | **on** (`MemoryCacheStore`: one lock per namespace, insertion-ordered) | your `CacheStore.compareAndSet` |
 | Removal on Shared Signals events | **on when you configured and started a `SignalsReceiver`**; no receiver, nothing changes | `SignalsReceiver.endOn(...)` |
 | Redaction in `toString` and log lines | **on** | none |
 | Wiping key and plaintext bytes after use | **on** where Java allows (see below) | none |
@@ -42,8 +42,21 @@ tag, both base64url. The additional authenticated data is each of
 big-endian length and the UTF-8 bytes, so an entry copied into another slot or
 another store does not open. The cipher is the JDK's `AES/GCM/NoPadding`.
 
-An entry that does not open (a changed byte, a key the provider no longer has,
-a plaintext entry under a configured key) is **deleted and treated as absent**:
+`CacheSeal.open` answers one of three things (`CacheSeal.Opened.Status`):
+`OPENED`; `NO_KEY`, when the envelope names a kid the provider does not hold;
+or `INVALID`, when the envelope is malformed, is a plaintext entry under a
+configured key, or its tag fails under a key the provider holds. An exception
+from the provider's `byId` (a key service that is down) propagates and deletes
+nothing.
+
+An entry sealed under a kid this process lacks (another process has already
+made a newer key current) is **kept** and treated as absent here: the process
+that holds the key still reads it. Such a process also refuses to rewrite a
+list it cannot read, so a sign-in there fails with `SamlError` rather than
+dropping other sessions from the list. To rotate, give every process the new
+key first and make it current afterwards.
+
+An `INVALID` entry is **deleted and treated as absent**:
 the session is not found, and the person signs in again. It is never an error
 the application has to handle.
 
@@ -61,8 +74,10 @@ the application has to handle.
 with), `byId(kid)` (the key an envelope names) and `indexKey()` (the HMAC key
 for slots, which must not change when the sealing key rotates).
 
-- `CacheKeyProvider.random()` is what the built-in `MemoryCacheStore` gets: one
-  random sealing key and one random index key per index or cache.
+- `CacheKeyProvider.random()` is what the built-in `MemoryCacheStore` holds
+  (`keyProvider()`): one random sealing key and one random index key per
+  store, used by every index and replay cache built over it without a
+  provider of its own.
 - `CacheKeyProvider.of(Map<String, byte[]> keys, String currentKid, byte[] indexKey)`
   takes 32-byte keys the application holds, for a store several processes
   share. To rotate, add the new key, make it current, and keep the old one
@@ -81,7 +96,7 @@ SignalsReceiver receiver = new SignalsReceiver(transmitter, this::end).sessionIn
 ## Your own store
 
 `CacheStore` is `get`, `put`, `remove` and `slots` by namespace and slot,
-plus `size` and `compareAndSet(namespace, slot, expected, next)` (`expected`
+plus `size`, `oldest` and `compareAndSet(namespace, slot, expected, next)` (`expected`
 null means absent, `next` null removes). The default `compareAndSet` is a
 synchronized get, compare and put on the store object: atomic within one
 process, **not across processes**. A store several processes share should
@@ -123,6 +138,11 @@ reason is revocation: a session the application never checks with `contains`
 quiet, and a later `session-revoked` or `account-disabled` would no longer find
 it to end. The absolute lifetime stays on at 30 days.
 
+At the size bound a new session evicts the oldest session slots through
+`CacheStore.oldest` (insertion order, which carries no identifier), opening
+only the entry it evicts. A store whose `oldest` returns null (the default)
+keeps no order and is not evicted by the index; bound it in the store.
+
 The replay cache's entries keep the assertion's own lifetime (its
 `NotOnOrAfter` plus the clock skew) and nothing else: forgetting an assertion
 earlier would let it be replayed. The size bounds (10,000 assertions, 100,000
@@ -138,9 +158,12 @@ before:
 - CAEP `session-revoked`: the session whose identity-provider `SessionIndex`
   the event names, or every session of the person when it names none;
 - RISC `sessions-revoked`, `account-disabled`, `account-purged`,
-  `credential-compromise` and `identifier-changed`.
+  `credential-compromise`, and `identifier-changed` when `endOn` names it.
 
-`identifier-changed` is now requested and ending by default.
+`identifier-changed` is handled when it is delivered, but is neither requested
+nor ending by default, so an existing receiver's stream is not changed on
+upgrade. Name it in `endOn(...)` to end sessions on it; a type `endOn` names is
+requested as well.
 CAEP `credential-change` and `token-claims-change` are delivered with the
 sessions they name in `SignalEvent.sessions` but do not end them by default: a
 SAML session has no token to refresh, so removing it would sign the person

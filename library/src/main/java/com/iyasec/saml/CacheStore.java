@@ -62,6 +62,19 @@ public interface CacheStore {
     }
 
     /**
+     * The slot of a namespace that was written first and is still there, so
+     * a cache at its size bound can evict without opening any entry. The
+     * default is null: the store keeps no order, and a cache over it does
+     * not evict (bound the store itself, for example with a TTL).
+     *
+     * @param namespace the kind of entry
+     * @return the oldest slot, or null
+     */
+    default String oldest(String namespace) {
+        return null;
+    }
+
+    /**
      * Writes {@code next} only when the slot still holds {@code expected}.
      * {@code expected == null} means the slot must be absent;
      * {@code next == null} removes it.

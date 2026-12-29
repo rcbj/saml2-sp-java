@@ -125,11 +125,15 @@ class SsfTest {
         MemorySessionIndex other = new MemorySessionIndex(shared, keys);
         MemorySessionIndex mine = new MemorySessionIndex(shared, keys);
         List<List<String>> ended = new ArrayList<>();
+        List<String> ending = new ArrayList<>(Events.DEFAULT_ENDING_EVENTS);
+        ending.add(Events.EVENT.get("identifier_changed"));
         SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> ended.add(new ArrayList<>(ids)))
-            .sessionIndex(mine).pollIntervalMs(60_000).log(quiet());
+            .sessionIndex(mine).endOn(ending).pollIntervalMs(60_000).log(quiet());
+        assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.EVENT.get("identifier_changed")), "not requested unless asked for");
+        assertFalse(Events.DEFAULT_ENDING_EVENTS.contains(Events.EVENT.get("identifier_changed")), "not ending unless asked for");
+        assertTrue(receiver.eventsRequested().contains(Events.EVENT.get("identifier_changed")), "endOn requests what it names");
         receiver.start();
         receiver.stop();
-        assertTrue(receiver.eventsRequested().contains(Events.EVENT.get("identifier_changed")));
         Map<String, String> who = new LinkedHashMap<>();
         who.put("T-a1", "tc-alice");
         who.put("T-a2", "tc-alice");
