@@ -396,12 +396,12 @@ class RedeliveryTest {
         CacheStore store = new MemoryCacheStore();
         MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
         index.add(session("L-j1", "judy"));
+        index.add(session("L-j2", "judy"));
         List<List<String>> ended = new ArrayList<>();
         SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> ended.add(ids))
             .sessionIndex(index).pollIntervalMs(60_000).clock(now::get).log(quiet());
         keys.down = true;
         assertEquals(null, index.take("L-j1"), "removed without being read");
-        index.add(session("L-j2", "judy"));
         receiver.untrack("L-j2");
         String slot = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-j1");
         assertEquals(null, store.get(MemorySessionIndex.SESSIONS, slot));

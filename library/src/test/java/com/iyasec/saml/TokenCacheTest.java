@@ -191,9 +191,13 @@ class TokenCacheTest {
         String before = dump(store, SESSION_SPACES);
         assertThrows(IllegalStateException.class, () -> outage.contains("L-kms"));
         assertThrows(IllegalStateException.class, () -> outage.byPerson("p-kms"));
-        assertThrows(IllegalStateException.class, () -> outage.take("L-kms"));
         assertEquals(before, dump(store, SESSION_SPACES));
         assertTrue(index.contains("L-kms"));
+        // A removal is the exception: it deletes the session without reading
+        // it, and leaves its names for pruning.
+        assertEquals(null, outage.take("L-kms"));
+        assertFalse(index.contains("L-kms"));
+        assertEquals(List.of(), index.byPerson("p-kms"));
     }
 
     @Test
