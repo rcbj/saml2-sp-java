@@ -654,6 +654,26 @@ class RedeliveryTest {
     }
 
     @Test
+    void aFetchedEntryWithoutAMarkerIsSkippedAndTheListingStillCounts() {
+        Failing store = new Failing();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-b1", "bea"));
+        index.add(session("L-b2", "bea"));
+        String b1 = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-b1");
+        // Not an entry this index wrote, and the store fails to delete it.
+        store.put(MemorySessionIndex.SESSIONS, b1, "not-a-session-entry");
+        store.unremovable.add(b1);
+        MemorySessionIndex.Found found = index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:bea", Long.MAX_VALUE);
+        assertEquals(List.of("L-b2"), found.ids());
+        assertTrue(found.listRead(), "the listing still counts as read");
+        assertEquals(null, found.failure(), "and it is not a failure");
+        assertEquals(null, found.entryFailure());
+        assertEquals(Map.of(), found.unreadable(), "nor an unreadable session to capture");
+        assertEquals(List.of("L-b2"), index.byPerson("urn:uuid:bea"));
+    }
+
+    @Test
     void aMarkerIsKeptByATouchAndBoundIntoTheSeal() {
         CacheStore store = new MemoryCacheStore();
         CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
