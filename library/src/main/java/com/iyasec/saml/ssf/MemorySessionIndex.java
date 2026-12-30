@@ -230,17 +230,57 @@ public final class MemorySessionIndex {
     }
 
     public List<String> byPerson(String person) {
-        return person == null ? List.of() : find(BY_PERSON, person, found -> person.equals(found.person));
+        return person == null ? List.of() : find(BY_PERSON, person, found -> person.equals(found.person), Long.MAX_VALUE).orThrow();
     }
 
     public List<String> byEmail(String email) {
         if (email == null) return List.of();
         String wanted = email.toLowerCase();
-        return find(BY_EMAIL, wanted, found -> wanted.equals(found.email));
+        return find(BY_EMAIL, wanted, found -> wanted.equals(found.email), Long.MAX_VALUE).orThrow();
     }
 
     public List<String> byIdpSession(String idpSession) {
-        return idpSession == null ? List.of() : find(BY_IDP, idpSession, found -> idpSession.equals(found.idpSession));
+        return idpSession == null ? List.of() : find(BY_IDP, idpSession, found -> idpSession.equals(found.idpSession), Long.MAX_VALUE).orThrow();
+    }
+
+    /** Which kind of identifier {@link #lookup} is given. */
+    enum Kind { PERSON, EMAIL, IDP_SESSION }
+
+    /**
+     * What a lookup found, and the first failure it went on past (an entry it
+     * could not read). The receiver acts on what was found and leaves the
+     * rest for redelivery.
+     *
+     * @param ids the local session ids found
+     * @param failure the first entry or list that could not be read, or null
+     */
+    record Found(List<String> ids, RuntimeException failure) {
+        List<String> orThrow() {
+            if (failure != null) throw failure;
+            return ids;
+        }
+    }
+
+    /**
+     * The live sessions of {@code value} created at or before
+     * {@code createdAtOrBefore} (epoch ms; {@code Long.MAX_VALUE} for all). A
+     * session whose creation time is unknown counts as created before.
+     */
+    Found lookup(Kind kind, String value, long createdAtOrBefore) {
+        if (value == null) return new Found(List.of(), null);
+        return switch (kind) {
+            case PERSON -> find(BY_PERSON, value, found -> value.equals(found.person), createdAtOrBefore);
+            case EMAIL -> {
+                String wanted = value.toLowerCase();
+                yield find(BY_EMAIL, wanted, found -> wanted.equals(found.email), createdAtOrBefore);
+            }
+            case IDP_SESSION -> find(BY_IDP, value, found -> value.equals(found.idpSession), createdAtOrBefore);
+        };
+    }
+
+    /** The absolute lifetime in milliseconds, 0 when off. */
+    long absoluteLifetimeMs() {
+        return absoluteMs;
     }
 
     /**
@@ -249,24 +289,41 @@ public final class MemorySessionIndex {
      * #PRUNE_GRACE_MS}: add() lists a session before writing it, so a slot
      * absent for a moment may be a sign-in in progress, and pruning it at once
      * would hide that session from a revocation. A list this process cannot
-     * open is left alone.
+     * open is left alone. An entry that cannot be read (its key provider
+     * failed) does not stop the pass: the first such failure is returned with
+     * what was found.
      */
-    private List<String> find(String namespace, String value, java.util.function.Predicate<Tracked> match) {
+    private Found find(String namespace, String value, java.util.function.Predicate<Tracked> match, long createdAtOrBefore) {
         String listSlot = slot(namespace, value);
         long now = clock.millis();
         List<String> out = new ArrayList<>();
-        List<String> listed = list(namespace, listSlot, store.get(namespace, listSlot));
-        if (listed == null) return out;
+        List<String> listed;
+        try {
+            listed = list(namespace, listSlot, store.get(namespace, listSlot));
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return new Found(out, err);
+        }
+        if (listed == null) return new Found(out, null);
+        RuntimeException failure = null;
         List<String> absent = new ArrayList<>();
         for (String slot : listed) {
-            String held = store.get(SESSIONS, slot);
-            if (held == null) {
-                absent.add(slot);
-                continue;
+            try {
+                String held = store.get(SESSIONS, slot);
+                if (held == null) {
+                    absent.add(slot);
+                    continue;
+                }
+                cleared(listSlot + " " + slot);
+                Entry entry = live(slot, held, now);
+                if (entry != null && match.test(entry.session) && (entry.createdAt < 0 || entry.createdAt <= createdAtOrBefore)) {
+                    out.add(entry.session.localId);
+                }
+            } catch (RuntimeException err) {
+                // Went on past it; the caller hears of the first one.
+                Caught.warn(err);
+                if (failure == null) failure = err;
             }
-            cleared(listSlot + " " + slot);
-            Entry entry = live(slot, held, now);
-            if (entry != null && match.test(entry.session)) out.add(entry.session.localId);
         }
         for (String slot : absent) {
             String suspect = listSlot + " " + slot;
@@ -274,10 +331,15 @@ public final class MemorySessionIndex {
             if (first == null || now - first < PRUNE_GRACE_MS) continue;
             cleared(suspect);
             if (store.get(SESSIONS, slot) != null) continue;
-            unlist(namespace, value, slot);
-            if (store.get(SESSIONS, slot) != null) index(namespace, value, slot);
+            try {
+                unlist(namespace, value, slot);
+                if (store.get(SESSIONS, slot) != null) index(namespace, value, slot);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (failure == null) failure = err;
+            }
         }
-        return out;
+        return new Found(out, failure);
     }
 
     /**
@@ -504,6 +566,13 @@ public final class MemorySessionIndex {
     /** An entry sealed under a key this process does not hold: kept, and treated as absent. */
     private static final Entry UNREADABLE = new Entry(null, 0, 0);
 
+    /**
+     * The creation time of an entry that does not record one. Under an
+     * absolute lifetime such an entry has ended; without one, a removal
+     * bounded by creation time counts it as covered.
+     */
+    private static final long UNKNOWN = -1;
+
     /** What a session entry's plaintext holds. */
     private record Entry(Tracked session, long createdAt, long lastUsedAt) {
         String json() {
@@ -513,7 +582,7 @@ public final class MemorySessionIndex {
             if (session.email != null) out.put("email", session.email);
             if (session.idpSession != null) out.put("idpSession", session.idpSession);
             if (session.expiresAt != null) out.put("expiresAt", session.expiresAt.toEpochMilli());
-            out.put("createdAt", createdAt);
+            if (createdAt >= 0) out.put("createdAt", createdAt);
             out.put("lastUsedAt", lastUsedAt);
             return Json.stringify(out);
         }
@@ -521,12 +590,12 @@ public final class MemorySessionIndex {
         static Entry parse(String json) {
             try {
                 if (!(Json.parse(json) instanceof Map<?, ?> map) || !(map.get("localId") instanceof String localId)
-                        || !(map.get("createdAt") instanceof Number created) || !(map.get("lastUsedAt") instanceof Number used)) {
+                        || !(map.get("lastUsedAt") instanceof Number used)) {
                     return null;
                 }
                 Instant expires = map.get("expiresAt") instanceof Number at ? Instant.ofEpochMilli(at.longValue()) : null;
                 return new Entry(new Tracked(localId, text(map.get("person")), text(map.get("email")), text(map.get("idpSession")), expires),
-                    created.longValue(), used.longValue());
+                    map.get("createdAt") instanceof Number created ? created.longValue() : UNKNOWN, used.longValue());
             } catch (IllegalArgumentException err) {
                 // Not an entry this index wrote: the caller deletes it.
                 Caught.warn(err);

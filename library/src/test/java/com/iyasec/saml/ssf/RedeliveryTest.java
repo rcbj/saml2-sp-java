@@ -1,0 +1,482 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+package com.iyasec.saml.ssf;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.iyasec.saml.CacheKeyProvider;
+import com.iyasec.saml.CacheSeal;
+import com.iyasec.saml.CacheStore;
+import com.iyasec.saml.Json;
+import com.iyasec.saml.MemoryCacheStore;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import javax.crypto.SecretKey;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * A removal that fails here leaves the SET to be delivered again; the
+ * redelivery is bounded, and what is still owed then goes on a retry list.
+ */
+class RedeliveryTest {
+    private static final java.security.KeyPair SIGNER;
+
+    static {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            SIGNER = generator.generateKeyPair();
+        } catch (Exception err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    private Transmitter stub;
+    private final AtomicLong now = new AtomicLong(1_900_000_000_000L);
+    private final ManualClock clock = new ManualClock(now);
+    private final List<String> errors = new CopyOnWriteArrayList<>();
+
+    @BeforeEach
+    void up() throws Exception {
+        stub = start();
+    }
+
+    @AfterEach
+    void down() {
+        stub.server.stop(0);
+    }
+
+    /** A provider whose byId fails while {@code down} is set, as a key service in an outage. */
+    private static final class Flaky implements CacheKeyProvider {
+        final CacheKeyProvider inner = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        volatile boolean down;
+
+        public CacheKey current() { return inner.current(); }
+
+        public SecretKey byId(String kid) {
+            if (down) throw new IllegalStateException("key service unavailable");
+            return inner.byId(kid);
+        }
+
+        public SecretKey indexKey() { return inner.indexKey(); }
+    }
+
+    /** A store that fails to read, or to remove, the slots named. */
+    private static final class Failing implements CacheStore {
+        final MemoryCacheStore inner = new MemoryCacheStore();
+        final List<String> unreadable = new CopyOnWriteArrayList<>();
+        final List<String> unremovable = new CopyOnWriteArrayList<>();
+
+        public String get(String namespace, String slot) {
+            if (unreadable.contains(slot)) throw new IllegalStateException("the store cannot read this entry");
+            return inner.get(namespace, slot);
+        }
+
+        public void put(String namespace, String slot, String value) { inner.put(namespace, slot, value); }
+
+        public void remove(String namespace, String slot) { inner.remove(namespace, slot); }
+
+        public List<String> slots(String namespace) { return inner.slots(namespace); }
+
+        public int size(String namespace) { return inner.size(namespace); }
+
+        public String oldest(String namespace) { return inner.oldest(namespace); }
+
+        public boolean compareAndSet(String namespace, String slot, String expected, String next) {
+            if (next == null && unremovable.contains(slot)) throw new IllegalStateException("the store cannot remove this entry");
+            return inner.compareAndSet(namespace, slot, expected, next);
+        }
+    }
+
+    private static byte[] key() {
+        byte[] out = new byte[32];
+        new SecureRandom().nextBytes(out);
+        return out;
+    }
+
+    private SignalsReceiver receiver(MemorySessionIndex index, List<List<String>> ended) {
+        SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> ended.add(new ArrayList<>(ids)))
+            .sessionIndex(index).pollIntervalMs(60_000).addSubjects(false).clock(now::get).log(new SignalsReceiver.Log() {
+                public void info(String message) {}
+                public void warn(String message) {}
+                public void error(String message) { errors.add(message); }
+            });
+        receiver.start();
+        receiver.stop();
+        return receiver;
+    }
+
+    private static MemorySessionIndex.Tracked session(String id, String person) {
+        return new MemorySessionIndex.Tracked(id, "urn:uuid:" + person, person + "@example.com", "IDP-" + id, null);
+    }
+
+    @Test
+    void aLocalFailureIsNeitherAcknowledgedNorRefused() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-a1", "alice"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        keys.down = true;
+        String jti = put(Events.EVENT.get("account_disabled"), person("alice"), null);
+        String foreign = put(Events.EVENT.get("account_disabled"), person("alice"), "someone-else");
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertFalse(stub.acked.contains(jti), "not acknowledged");
+        assertFalse(stub.errs.containsKey(jti), "not refused");
+        assertTrue(stub.queue.containsKey(jti), "so it is delivered again");
+        assertTrue(stub.errs.containsKey(foreign), "a SET that does not validate is still refused");
+        assertEquals(List.of(), ended);
+        keys.down = false;
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-a1")), ended);
+        assertFalse(index.contains("L-a1"));
+        receiver.pollOnce();
+        assertTrue(stub.acked.contains(jti));
+        assertEquals(0, receiver.retriesPending());
+    }
+
+    @Test
+    void afterFifteenMinutesTheSetIsRefusedAndItsRemovalRetriedAtEachPoll() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-b1", "bob"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        keys.down = true;
+        String jti = put(Events.EVENT.get("sessions_revoked"), person("bob"), null);
+        receiver.pollOnce();
+        now.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS - 1);
+        receiver.pollOnce();
+        assertFalse(stub.errs.containsKey(jti), "still within its fifteen minutes");
+        now.addAndGet(1);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals("invalid_request", ((Map<?, ?>) stub.errs.get(jti)).get("err"), "refused at the limit");
+        assertFalse(stub.queue.containsKey(jti));
+        assertEquals(1, receiver.retriesPending(), "its removal is kept");
+        assertTrue(errors.stream().anyMatch(line -> line.startsWith("ssf-redelivery-limit: SET " + jti)));
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending(), "still failing: still kept");
+        keys.down = false;
+        receiver.pollOnce();
+        assertEquals(0, receiver.retriesPending());
+        assertEquals(List.of(List.of("L-b1")), ended, "the retry removed the session and told the application");
+        assertFalse(index.contains("L-b1"));
+    }
+
+    @Test
+    void aRetryRemovesOnlySessionsThatExistedWhenTheEventWasIssued() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-c-old", "carol"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        keys.down = true;
+        put(Events.EVENT.get("account_purged"), person("carol"), null, now.get() / 1000);
+        receiver.pollOnce();
+        now.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        keys.down = false;
+        index.add(session("L-c-new", "carol"));
+        now.addAndGet(1);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-c-old")), ended);
+        assertFalse(index.contains("L-c-old"));
+        assertTrue(index.contains("L-c-new"), "signed in after the event and its skew: kept");
+        assertEquals(0, receiver.retriesPending());
+    }
+
+    @Test
+    void aSessionWhoseCreationIsUnknownCountsAsCovered() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock).absoluteLifetimeSec(0);
+        index.add(session("L-d1", "dave"));
+        String slot = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-d1");
+        // An entry that records no creation time.
+        String json = "{\"localId\":\"L-d1\",\"person\":\"urn:uuid:dave\",\"lastUsedAt\":" + now.get() + "}";
+        store.put(MemorySessionIndex.SESSIONS, slot, CacheSeal.seal(keys, MemorySessionIndex.SESSIONS, slot, json.getBytes(StandardCharsets.UTF_8)));
+        index.add(session("L-d2", "dave"));
+        assertEquals(List.of("L-d1"), index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:dave", now.get() - 1).ids());
+        assertEquals(List.of("L-d1", "L-d2"), index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:dave", now.get()).ids());
+    }
+
+    @Test
+    void theLibraryRemovesFirstAndTellsTheApplicationOfEverySessionRemoved() {
+        Failing store = new Failing();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-e1", "erin"));
+        index.add(session("L-e2", "erin"));
+        index.add(session("L-e3", "erin"));
+        String stuck = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-e2");
+        store.unremovable.add(stuck);
+        List<List<String>> ended = new ArrayList<>();
+        List<Boolean> goneWhenTold = new ArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> {
+            ended.add(new ArrayList<>(ids));
+            for (String id : ids) goneWhenTold.add(!index.contains(id));
+            throw new IllegalStateException("the application's own sign-out failed");
+        }).sessionIndex(index).pollIntervalMs(60_000).addSubjects(false).clock(now::get).log(quiet());
+        receiver.start();
+        receiver.stop();
+        String jti = put(Events.EVENT.get("credential_compromise"), person("erin"), null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-e1", "L-e3")), ended, "told of the sessions removed, though one removal failed");
+        assertEquals(List.of(true, true), goneWhenTold, "removed before the application was told");
+        assertTrue(index.contains("L-e2"));
+        receiver.pollOnce();
+        assertFalse(stub.acked.contains(jti) || stub.errs.containsKey(jti), "the failed removal leaves the SET for redelivery");
+        store.unremovable.clear();
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-e1", "L-e3"), List.of("L-e2")), ended);
+        receiver.pollOnce();
+        assertTrue(stub.acked.contains(jti), "a callback that throws does not stop the acknowledgement");
+    }
+
+    @Test
+    void aRemovalPassGoesOnPastAnEntryItCannotRead() {
+        Failing store = new Failing();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-f1", "frank"));
+        index.add(session("L-f2", "frank"));
+        index.add(session("L-f3", "frank"));
+        store.unreadable.add(CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-f2"));
+        MemorySessionIndex.Found found = index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:frank", Long.MAX_VALUE);
+        assertEquals(List.of("L-f1", "L-f3"), found.ids(), "went on past the unreadable one");
+        assertNotNull(found.failure());
+        assertThrows(IllegalStateException.class, () -> index.byPerson("urn:uuid:frank"), "and throws once, at the end");
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        String jti = put(Events.EVENT.get("account_disabled"), person("frank"), null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-f1", "L-f3")), ended);
+        receiver.pollOnce();
+        assertFalse(stub.acked.contains(jti), "left for redelivery");
+        store.unreadable.clear();
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-f1", "L-f3"), List.of("L-f2")), ended);
+    }
+
+    @Test
+    void theRetryListIsBoundedRotatesAndExpires() {
+        List<String> logged = new ArrayList<>();
+        AtomicLong at = new AtomicLong(1000);
+        RevocationRetries list = new RevocationRetries(3, at::get, new SignalsReceiver.Log() {
+            public void info(String message) {}
+            public void warn(String message) {}
+            public void error(String message) { logged.add(message); }
+        });
+        for (String who : List.of("a", "b", "c", "d")) {
+            list.keep(List.of(new RevocationRetries.Retry("type-" + who, Map.of("person", who), at.getAndIncrement(), 0)));
+        }
+        assertEquals(3, list.size());
+        assertTrue(logged.get(0).startsWith("ssf-retry-limit: a session removal (type-a)"), "the oldest is dropped and logged");
+        List<String> tried = new ArrayList<>();
+        list.apply(Long.MAX_VALUE, 2, Long.MAX_VALUE, retry -> tried.add(retry.eventType()) && false);
+        list.apply(Long.MAX_VALUE, 2, Long.MAX_VALUE, retry -> tried.add(retry.eventType()) && false);
+        assertEquals(List.of("type-b", "type-c", "type-d", "type-b"), tried, "in turn: every entry gets its turn");
+        tried.clear();
+        list.apply(Long.MAX_VALUE, 100, 5, retry -> {
+            tried.add(retry.eventType());
+            at.addAndGet(5);
+            return false;
+        });
+        assertEquals(1, tried.size(), "the time budget ends the pass");
+        list.apply(10, 100, Long.MAX_VALUE, retry -> true);
+        assertEquals(0, list.size(), "older than the lifetime, or done: dropped");
+        assertTrue(new RevocationRetries.Retry("t", Map.of("person", "secret-person"), 0, 0).toString().contains("<redacted>"));
+        assertFalse(new RevocationRetries.Retry("t", Map.of("person", "secret-person"), 0, 0).toString().contains("secret-person"));
+    }
+
+    private static SignalsReceiver.Log quiet() {
+        return new SignalsReceiver.Log() {
+            public void info(String message) {}
+            public void warn(String message) {}
+            public void error(String message) {}
+        };
+    }
+
+    private static Map<String, Object> person(String person) {
+        return Map.of("format", "iss_sub", "sub", "urn:uuid:" + person);
+    }
+
+    private String put(String type, Map<String, Object> subId, String aud) {
+        return put(type, subId, aud, null);
+    }
+
+    private String put(String type, Map<String, Object> subId, String aud, Long iat) {
+        String jti = UUID.randomUUID().toString();
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("iss", stub.url);
+        payload.put("aud", aud == null ? "my-app" : aud);
+        payload.put("jti", jti);
+        payload.put("iat", iat == null ? now.get() / 1000 : iat);
+        payload.put("sub_id", subId);
+        payload.put("events", Map.of(type, Map.of("event_timestamp", 1)));
+        stub.queue.put(jti, jws(payload));
+        return jti;
+    }
+
+    private static String jws(Map<String, Object> payload) {
+        try {
+            String h = b64(Json.stringify(Map.of("alg", "RS256", "kid", "k1", "typ", "secevent+jwt")).getBytes(StandardCharsets.UTF_8));
+            String p = b64(Json.stringify(payload).getBytes(StandardCharsets.UTF_8));
+            Signature signature = Signature.getInstance("SHA256withRSA");
+            signature.initSign(SIGNER.getPrivate());
+            signature.update((h + "." + p).getBytes(StandardCharsets.UTF_8));
+            return h + "." + p + "." + b64(signature.sign());
+        } catch (Exception err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    private static Map<String, Object> jwk() {
+        RSAPublicKey publicKey = (RSAPublicKey) SIGNER.getPublic();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("kty", "RSA");
+        out.put("n", b64(unsigned(publicKey.getModulus().toByteArray())));
+        out.put("e", b64(unsigned(publicKey.getPublicExponent().toByteArray())));
+        out.put("kid", "k1");
+        out.put("alg", "RS256");
+        out.put("use", "sig");
+        return out;
+    }
+
+    private static byte[] unsigned(byte[] bytes) {
+        if (bytes.length > 1 && bytes[0] == 0) {
+            byte[] trimmed = new byte[bytes.length - 1];
+            System.arraycopy(bytes, 1, trimmed, 0, trimmed.length);
+            return trimmed;
+        }
+        return bytes;
+    }
+
+    private static String b64(byte[] data) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(data);
+    }
+
+    private static Transmitter start() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Transmitter transmitter = new Transmitter(server);
+        server.createContext("/", exchange -> dispatch(exchange, transmitter));
+        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "stub-ssf-redelivery");
+            thread.setDaemon(true);
+            return thread;
+        }));
+        server.start();
+        transmitter.url = "http://127.0.0.1:" + server.getAddress().getPort();
+        return transmitter;
+    }
+
+    private static void dispatch(HttpExchange exchange, Transmitter transmitter) throws java.io.IOException {
+        String path = exchange.getRequestURI().getPath();
+        String text = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        if ("/.well-known/ssf-configuration".equals(path)) {
+            send(exchange, 200, Map.of(
+                "issuer", transmitter.url,
+                "jwks_uri", transmitter.url + "/jwks",
+                "configuration_endpoint", transmitter.url + "/ssf/stream",
+                "delivery_methods_supported", List.of("urn:ietf:rfc:8936")
+            ));
+            return;
+        }
+        if ("/jwks".equals(path)) {
+            send(exchange, 200, Map.of("keys", List.of(jwk())));
+            return;
+        }
+        if ("/ssf/stream".equals(path) && "GET".equals(exchange.getRequestMethod())) {
+            send(exchange, 200, List.of());
+            return;
+        }
+        if ("/ssf/stream".equals(path) && "POST".equals(exchange.getRequestMethod())) {
+            Map<String, Object> stream = new LinkedHashMap<>();
+            stream.put("stream_id", "s1");
+            stream.put("iss", transmitter.url);
+            stream.put("aud", "my-app");
+            stream.put("delivery", Map.of("method", "urn:ietf:rfc:8936", "endpoint_url", transmitter.url + "/ssf/poll/s1"));
+            send(exchange, 201, stream);
+            return;
+        }
+        if (path.startsWith("/ssf/poll/")) {
+            Map<?, ?> body = text.isEmpty() ? Map.of() : (Map<?, ?>) Json.parse(text);
+            if (body.get("ack") instanceof List<?> list) {
+                for (Object jti : list) {
+                    transmitter.acked.add(String.valueOf(jti));
+                    transmitter.queue.remove(String.valueOf(jti));
+                }
+            }
+            if (body.get("setErrs") instanceof Map<?, ?> map) {
+                map.forEach((key, value) -> transmitter.errs.put(String.valueOf(key), value));
+                for (Object key : map.keySet()) transmitter.queue.remove(String.valueOf(key));
+            }
+            send(exchange, 200, Map.of("sets", new LinkedHashMap<>(transmitter.queue), "moreAvailable", false));
+            return;
+        }
+        send(exchange, 404, Map.of("err", "not found"));
+    }
+
+    private static void send(HttpExchange exchange, int status, Object body) throws java.io.IOException {
+        byte[] raw = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("content-type", "application/json");
+        exchange.sendResponseHeaders(status, raw.length);
+        exchange.getResponseBody().write(raw);
+        exchange.close();
+    }
+
+    private static final class Transmitter {
+        final HttpServer server;
+        final Map<String, String> queue = new java.util.concurrent.ConcurrentHashMap<>();
+        final List<String> acked = new CopyOnWriteArrayList<>();
+        final Map<String, Object> errs = new java.util.concurrent.ConcurrentHashMap<>();
+        String url = "";
+
+        Transmitter(HttpServer server) { this.server = server; }
+    }
+
+    private static final class ManualClock extends Clock {
+        private final AtomicLong millis;
+
+        ManualClock(AtomicLong millis) { this.millis = millis; }
+
+        @Override
+        public ZoneId getZone() { return ZoneOffset.UTC; }
+
+        @Override
+        public Clock withZone(ZoneId zone) { return this; }
+
+        @Override
+        public long millis() { return millis.get(); }
+
+        @Override
+        public Instant instant() { return Instant.ofEpochMilli(millis.get()); }
+    }
+}

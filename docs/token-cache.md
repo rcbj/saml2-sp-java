@@ -194,6 +194,33 @@ sessions they name in `SignalEvent.sessions` but do not end them by default: a
 SAML session has no token to refresh, so removing it would sign the person
 out. Add them with `endOn(...)` to sign out on them.
 
+### When a removal fails here
+
+The receiver removes the sessions from the index first, then calls your
+`EndSessions` callback with every session it removed, even when another
+removal for the same event failed. A callback that throws is logged, and the
+SET is still acknowledged: the sessions are already gone from the index.
+
+A removal pass goes on past an entry it cannot read or remove, and the failure
+is reported once at the end. Such a failure is local (a key provider outage, a
+store that cannot be reached), not a fault in the SET, so the SET is neither
+acknowledged nor refused, and the transmitter delivers it again. Only a SET
+whose signature or contents do not check out is refused.
+
+Redelivery is bounded: 15 minutes from the SET's first failure here, measured
+per `jti` (at most 10,000 `jti`s are remembered). After that the SET is refused,
+so it stops coming back, and each removal it still owes is kept on a retry
+list: the event type, the subject, and a bound, the earlier of the SET's `iat`
+and its first failure here. Each poll tries the list again, at most 100 entries
+or 2 seconds per poll, in turn, so every entry gets its turn. A retry removes
+only sessions created at or before the bound plus 60 seconds of clock skew, so a
+person who signed in again after the event keeps the new session; a session
+that records no creation time counts as covered and is removed. The list holds
+at most 10,000 entries, dropping and logging the oldest, and an entry is dropped
+once it is older than the index's absolute lifetime (30 days when that is off).
+`SignalsReceiver.retriesPending()` says how many wait. The list is in this
+process's memory only.
+
 ## Redaction
 
 No `toString()` prints a key, a private key, an assertion, a response body,
