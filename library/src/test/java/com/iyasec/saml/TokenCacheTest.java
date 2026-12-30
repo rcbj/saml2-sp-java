@@ -161,7 +161,7 @@ class TokenCacheTest {
         rotated.add(new MemorySessionIndex.Tracked("L-new", "p-rot", null, "I-new", null));
         behind.add(new MemorySessionIndex.Tracked("L-old", "p-other", null, "I-old", null));
         assertEquals(CacheSeal.Opened.Status.NO_KEY,
-            CacheSeal.open(rotation(all, index, "k1", "k1"), "saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"),
+            openSession(rotation(all, index, "k1", "k1"), CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"),
                 store.get("saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"))).status());
         String before = dump(store, SESSION_SPACES);
         assertFalse(behind.contains("L-new"), "it cannot read it");
@@ -230,7 +230,7 @@ class TokenCacheTest {
         assertNull(store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-old")), "deleted at read");
         assertFalse(index.contains("L-idle"), "past the idle timeout");
         assertTrue(index.contains("L-fresh"));
-        Map<String, Object> touched = cast(Json.parse(new String(CacheSeal.open(keys, "saml-session",
+        Map<String, Object> touched = cast(Json.parse(new String(openSession(keys,
             CacheSeal.slot(keys, "saml-session", "L-fresh"), store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-fresh"))).plaintext(),
             StandardCharsets.UTF_8)));
         assertTrue(((Number) touched.get("lastUsedAt")).longValue() >= now, "the use was written back");
@@ -271,6 +271,12 @@ class TokenCacheTest {
         assertEquals("L-quiet", index.take("L-quiet").localId(), "and removed by the revocation");
         assertFalse(index.contains("L-quiet"));
         assertEquals(0, store.size("saml-session"));
+    }
+
+    /** Opens a session entry: <marker>.<value sealed with the marker bound into its slot>. */
+    private static CacheSeal.Opened openSession(CacheKeyProvider keys, String slot, String held) {
+        int dot = held.indexOf('.');
+        return CacheSeal.open(keys, "saml-session", slot + "." + held.substring(0, dot), held.substring(dot + 1));
     }
 
     private static void write(CacheStore store, CacheKeyProvider keys, String id, long created, long used) {
