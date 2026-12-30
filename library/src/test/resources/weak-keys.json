@@ -1,0 +1,15 @@
+{
+  "description": "Public test material only: an RS256 Security Event Token and an rsa-sha256 value signed with a 1024-bit RSA key, and an rsa-sha1 value signed with a 2048-bit RSA key. Each must be refused. The private keys were discarded.",
+  "token": "eyJhbGciOiJSUzI1NiIsImtpZCI6InNtYWxsIn0.eyJpc3MiOiJodHRwczovL3RyYW5zbWl0dGVyLmV4YW1wbGUiLCJqdGkiOiIxIiwiZXZlbnRzIjp7fX0.cBCkVe6rZpNPWdWPJlEv_mfq00uYirBCjHLFgND3TbHP1kDjh6vwAx_4EbCiXsHJ-rXv7atHeldA8j7hVj_mual5cf-8YkG5shOMge4p59LM2cCbGN8_OEivYQvw6ogNyUJpKhsxvkq-FsRCWKFDvcAYWywKFI6DP2cyjRZUKmA",
+  "jwk": {
+    "kty": "RSA",
+    "kid": "small",
+    "n": "3QI02mkvHECyigbf8RlX4kthKU6igTdkuTTgPgnrXGNgJCcZQwEEAdccIMbAudaPcHkpMO60tocVasf7S71ouAaWqnqEifNMP4y4cWySFUpIwETthWAAHpybbjL3hAQckjsZ1ZxY4ixCzFiMf5C9vN-S94Eaqw3NmF-fTgJ8KqM",
+    "e": "AQAB"
+  },
+  "data_b64": "YSBzaWduZWQgcXVlcnk=",
+  "rsa1024_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDdAjTaaS8cQLKKBt/xGVfiS2Ep\nTqKBN2S5NOA+CetcY2AkJxlDAQQB1xwgxsC51o9weSkw7rS2hxVqx/tLvWi4Bpaq\neoSJ80w/jLhxbJIVSkjARO2FYAAenJtuMveEBBySOxnVnFjiLELMWIx/kL2835L3\ngRqrDc2YX59OAnwqowIDAQAB\n-----END PUBLIC KEY-----\n",
+  "rsa_sha256_by_rsa1024_b64": "FHvf08WrftyBbkcX3HBJtcwDC693SNAv2/Y5v6NqD2h5gqCjic60kHj0KVRRMRlzbuRJoxqp1tAtHr3tCuDxyrcPD/zja1OFT2wkbOABTWgbjGDedxizzKKu4ps1lJtkh9P1AG42td16tz3LFs8xoN4stTgzHT8HSr6/4g1lP8c=",
+  "rsa2048_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4oXpA+bWq/758/47JLv8\nVO1QJJrGhbnc6vQOwXy//kau9Y9yhIUsWE5BRoF9xgjlmsxBhGVcNB8Gr8QxS72o\nCGmNM1uEgdo1wNhGtg7/ZKfOmcnNb5QEMDVn7T1REsdVUO6JaT/I3lpwygWvvIYK\nB4lZR3+YcJ55qu1c8s5cLe8djan7194Z4srF7ecOivmProz/FXNX0K5vfe1X4Qm3\n1/Wnci4lgdyXz3p1bt6dC0k7WLFDXBv9299HjQBAiapBcn8LAkSkkYZ/8CzsWQEP\nVhmbQLLFGEHHuzgV2IjoHtgY4zmw+2sfMpxS1bm0r9S4JbVeKWbMfVPUGvv/DPs8\nFwIDAQAB\n-----END PUBLIC KEY-----\n",
+  "rsa_sha1_by_rsa2048_b64": "JdsTERHr8/wEjIxElpWdbG/SKXBRVswzVTHDiYMrAupgoLGRPvYzyWZufUulFNkZCURA3Vnpzcqb1lMUp7PvvcZJ/VN3TY2pCPKzD0X+CWVO86kdYV6ZWAVyjkiwoQUya4tcIOpB4j0KuMs6qyCnnF4qRW0b1tIoqE35P8qMygpnoNDcwO6Omo5LuYRDIAAFHbImx6+geOQPScs/OwZ/GgyJ6ItcOE27jOt5mQ/L/K1ZucYQsWhOfdtC99gA4k7nQrZp2BIeiH9mABsGxsI/TuQBx5VPrQg7BRa6KwM3d/AzTmU/Wz+S/uQ9cj2JvKXfGb11U00Siwr1c4XxdV1+kQ=="
+}
