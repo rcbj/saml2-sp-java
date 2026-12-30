@@ -524,16 +524,18 @@ public final class MemorySessionIndex {
                     sessions.add(entry.session);
                 }
             } catch (RuntimeException err) {
-                // Went on past it. One whose entry could be fetched is
-                // reported as unreadable, with its marker; otherwise the
-                // caller hears of the first failure.
+                // Went on past it. A session that could not be fetched
+                // leaves the listing incomplete, and the caller hears of the
+                // first such failure. One that was fetched is reported as
+                // unreadable with its marker; one fetched without a marker
+                // is not a session entry this index wrote, and is skipped.
                 Caught.warn(err);
-                if (held != null && marker(held) != null) {
-                    unreadable.put(slot, marker(held));
-                    if (entryFailure == null) entryFailure = err;
-                } else {
+                if (held == null) {
                     fetched = false;
                     if (failure == null) failure = err;
+                } else if (marker(held) != null) {
+                    unreadable.put(slot, marker(held));
+                    if (entryFailure == null) entryFailure = err;
                 }
             }
         }
