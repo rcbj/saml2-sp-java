@@ -233,8 +233,8 @@ public final class SignalsReceiver {
         iteration(chain);
     }
 
-    /** Whether polling is on (for tests in this package). */
-    boolean polling() {
+    /** @return whether polling is on: true from {@link #start()} until {@link #stop()} or a fatal error */
+    public boolean isRunning() {
         return running;
     }
 
@@ -267,7 +267,8 @@ public final class SignalsReceiver {
         }
         try {
             boolean result = pollNow();
-            reportPepStream(true);
+            // A stopped receiver never reports its stream up.
+            if (running) reportPepStream(true);
             mine.complete(result);
             return result;
         } catch (VirtualMachineError err) {

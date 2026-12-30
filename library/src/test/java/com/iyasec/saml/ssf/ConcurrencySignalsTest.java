@@ -217,7 +217,7 @@ class ConcurrencySignalsTest {
                 until(() -> !ended.isEmpty());
                 assertEquals(1, thrown.get(), "the Error was raised");
                 assertEquals(List.of("survivor-1"), ended);
-                assertTrue(receiver.polling());
+                assertTrue(receiver.isRunning());
             } finally {
                 receiver.stop();
             }
@@ -237,37 +237,64 @@ class ConcurrencySignalsTest {
         try {
             OutOfMemoryError injected = new OutOfMemoryError("a VirtualMachineError injected into a delivery");
             java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicBoolean hold = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicReference<Thread> owner = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
             SignalsReceiver receiver = new SignalsReceiver(own.url, (ids, event) -> {
-                if (armed.get()) {
-                    spin(100_000_000L);
-                    throw injected;
+                if (!armed.get()) return;
+                if (hold.get()) {
+                    owner.set(Thread.currentThread());
+                    entered.countDown();
+                    try {
+                        release.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException err) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
+                throw injected;
             }).pollIntervalMs(60_000).log(quiet());
             // The polling loop.
             receiver.start();
-            assertTrue(receiver.polling());
+            assertTrue(receiver.isRunning());
             receiver.track("fatal-1", login("fatal"));
             armed.set(true);
             own.put(Events.EVENT.get("session_revoked"), Map.of("format", "iss_sub", "iss", own.url, "sub", "urn:uuid:fatal"));
             OutOfMemoryError loop = org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, receiver::iterateOnce);
             org.junit.jupiter.api.Assertions.assertSame(injected, loop);
-            org.junit.jupiter.api.Assertions.assertFalse(receiver.polling(), "running is false");
+            org.junit.jupiter.api.Assertions.assertFalse(receiver.isRunning(), "running is false");
             assertEquals(com.iyasec.pep.EventStream.DOWN, receiver.reportedStream(), "the stream was reported down");
-            // Callers of pollOnce(), one owning the poll and the rest waiting on it.
-            CyclicBarrier barrier = new CyclicBarrier(4);
-            List<Future<Boolean>> all = new ArrayList<>();
+            // Callers of pollOnce(): the owner is held inside the poll until every other caller
+            // is waiting on it (by thread state), so each of them is a waiter.
+            hold.set(true);
+            Throwable[] got = new Throwable[4];
+            Thread[] callers = new Thread[4];
             for (int t = 0; t < 4; t++) {
-                all.add(pool.submit(() -> {
-                    await(barrier);
-                    return receiver.pollOnce();
-                }));
+                int slot = t;
+                callers[t] = new Thread(() -> {
+                    try {
+                        receiver.pollOnce();
+                    } catch (Throwable err) {
+                        got[slot] = err;
+                    }
+                }, "pollOnce-caller-" + t);
+                callers[t].start();
             }
-            for (Future<Boolean> future : all) {
-                java.util.concurrent.ExecutionException failed = org.junit.jupiter.api.Assertions.assertThrows(
-                    java.util.concurrent.ExecutionException.class, () -> future.get(30, java.util.concurrent.TimeUnit.SECONDS));
-                org.junit.jupiter.api.Assertions.assertSame(injected, failed.getCause());
+            assertTrue(entered.await(20, java.util.concurrent.TimeUnit.SECONDS), "a caller owns the poll");
+            long deadline = System.nanoTime() + 20_000_000_000L;
+            boolean allWaiting = false;
+            while (!allWaiting && System.nanoTime() < deadline) {
+                allWaiting = true;
+                for (Thread caller : callers) {
+                    if (caller != owner.get() && caller.getState() != Thread.State.WAITING) allWaiting = false;
+                }
+                if (!allWaiting) Thread.sleep(5);
             }
-            org.junit.jupiter.api.Assertions.assertFalse(receiver.polling());
+            assertTrue(allWaiting, "every other caller is waiting on the owner's poll");
+            release.countDown();
+            for (Thread caller : callers) caller.join(30_000);
+            for (int t = 0; t < 4; t++) org.junit.jupiter.api.Assertions.assertSame(injected, got[t], "caller " + t);
+            org.junit.jupiter.api.Assertions.assertFalse(receiver.isRunning());
             assertEquals(com.iyasec.pep.EventStream.DOWN, receiver.reportedStream());
         } finally {
             pool.shutdownNow();
