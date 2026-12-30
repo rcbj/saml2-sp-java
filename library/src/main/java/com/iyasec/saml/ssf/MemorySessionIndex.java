@@ -196,6 +196,75 @@ public final class MemorySessionIndex {
      * removed too (this is a sign-out), and null is returned, as is one
      * whose key provider fails: it is removed without being read.
      */
+    /**
+     * Removes {@code localId} for a revocation: only the version it read and
+     * opened is deleted (compare-and-set on it), a few attempts at most. A
+     * key provider that fails, an entry sealed under a key this process
+     * lacks, or an entry that keeps changing throws, so the revocation is
+     * tried again; nothing is deleted unread. Null when already gone.
+     */
+    Tracked takeChecked(String localId) {
+        if (localId == null) return null;
+        String slot = slot(SESSIONS, localId);
+        for (int attempt = 0; attempt < TAKE_ATTEMPTS; attempt++) {
+            String held = store.get(SESSIONS, slot);
+            if (held == null) return null;
+            Entry entry = open(SESSIONS, slot, held);
+            if (entry == UNREADABLE) throw new IllegalStateException("a session is sealed under a key this process does not hold");
+            if (entry == null) return null;
+            if (store.compareAndSet(SESSIONS, slot, held, null)) {
+                unindex(entry.session, slot, null);
+                return entry.session;
+            }
+        }
+        throw new IllegalStateException("a session changed while it was being removed");
+    }
+
+    /** At most this many sessions removed unread are kept to be read later; the oldest goes first. */
+    static final int REMOVED_UNREAD_MAX = 1000;
+    /** Slot to the sealed entry take() removed without reading; ciphertext only, in memory. */
+    private final LinkedHashMap<String, String> removedUnread = new LinkedHashMap<>();
+
+    private void removedUnread(String slot, String held) {
+        synchronized (removedUnread) {
+            removedUnread.put(slot, held);
+            while (removedUnread.size() > REMOVED_UNREAD_MAX) removedUnread.remove(removedUnread.keySet().iterator().next());
+        }
+    }
+
+    /**
+     * The sessions take() removed without reading that can be read now; each
+     * is forgotten once read, or once it does not open. One whose key
+     * provider still fails, or whose key this process lacks, waits.
+     */
+    List<Tracked> reopenRemoved() {
+        Map<String, String> waiting;
+        synchronized (removedUnread) {
+            if (removedUnread.isEmpty()) return List.of();
+            waiting = new LinkedHashMap<>(removedUnread);
+        }
+        List<Tracked> out = new ArrayList<>();
+        for (Map.Entry<String, String> item : waiting.entrySet()) {
+            Plain plain;
+            try {
+                plain = read(SESSIONS, item.getKey(), item.getValue());
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                continue;
+            }
+            if (plain.noKey()) continue;
+            Entry entry = plain.json() == null ? null : Entry.parse(plain.json());
+            if (entry != null) out.add(entry.session);
+            synchronized (removedUnread) {
+                removedUnread.remove(item.getKey(), item.getValue());
+            }
+        }
+        return out;
+    }
+
+    /** How many times {@link #takeChecked} reads a session that changes under it. */
+    static final int TAKE_ATTEMPTS = 3;
+
     public Tracked take(String localId) {
         if (localId == null) return null;
         String slot = slot(SESSIONS, localId);
@@ -211,7 +280,10 @@ public final class MemorySessionIndex {
                 // names are left for find() to prune, so a removal never
                 // fails on a key problem.
                 Caught.warn(err);
-                if (store.compareAndSet(SESSIONS, slot, held, null)) return null;
+                if (store.compareAndSet(SESSIONS, slot, held, null)) {
+                    removedUnread(slot, held);
+                    return null;
+                }
                 continue;
             }
             if (store.compareAndSet(SESSIONS, slot, held, null)) {
@@ -265,8 +337,18 @@ public final class MemorySessionIndex {
      *
      * @param ids the local session ids found
      * @param failure the first entry or list that could not be read, or null
+     * @param sessions the sessions found, in the order of {@code ids}
      */
-    record Found(List<String> ids, RuntimeException failure) {
+    record Found(List<String> ids, RuntimeException failure, List<Tracked> sessions) {
+        Found(List<String> ids, RuntimeException failure) {
+            this(ids, failure, List.of());
+        }
+
+        @Override
+        public String toString() {
+            return "Found[ids=" + ids.size() + ", failure=" + (failure == null ? null : failure.getClass().getName()) + "]";
+        }
+
         List<String> orThrow() {
             if (failure != null) throw failure;
             return ids;
@@ -309,6 +391,7 @@ public final class MemorySessionIndex {
         String listSlot = slot(namespace, value);
         long now = clock.millis();
         List<String> out = new ArrayList<>();
+        List<Tracked> sessions = new ArrayList<>();
         List<String> listed;
         try {
             listed = list(namespace, listSlot, store.get(namespace, listSlot));
@@ -330,6 +413,7 @@ public final class MemorySessionIndex {
                 Entry entry = live(slot, held, now);
                 if (entry != null && match.test(entry.session) && (entry.createdAt < 0 || entry.createdAt <= createdAtOrBefore)) {
                     out.add(entry.session.localId);
+                    sessions.add(entry.session);
                 }
             } catch (RuntimeException err) {
                 // Went on past it; the caller hears of the first one.
@@ -351,7 +435,7 @@ public final class MemorySessionIndex {
                 if (failure == null) failure = err;
             }
         }
-        return new Found(out, failure);
+        return new Found(out, failure, sessions);
     }
 
     /**

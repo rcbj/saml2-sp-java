@@ -91,6 +91,7 @@ class RedeliveryTest {
         final MemoryCacheStore inner = new MemoryCacheStore();
         final List<String> unreadable = new CopyOnWriteArrayList<>();
         final List<String> unremovable = new CopyOnWriteArrayList<>();
+        final List<String> changing = new CopyOnWriteArrayList<>();
 
         public String get(String namespace, String slot) {
             if (unreadable.contains(slot)) throw new IllegalStateException("the store cannot read this entry");
@@ -109,6 +110,7 @@ class RedeliveryTest {
 
         public boolean compareAndSet(String namespace, String slot, String expected, String next) {
             if (next == null && unremovable.contains(slot)) throw new IllegalStateException("the store cannot remove this entry");
+            if (next == null && changing.contains(slot)) return false;
             return inner.compareAndSet(namespace, slot, expected, next);
         }
     }
@@ -429,6 +431,86 @@ class RedeliveryTest {
         assertEquals(1, receiver.retriesPending());
     }
 
+    @Test
+    void anAccountWideEventNamingOnlyASessionEndsEverySessionOfItsOwner() {
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), CacheKeyProvider.random()).clock(clock);
+        index.add(session("L-m1", "mallory"));
+        index.add(session("L-m2", "mallory"));
+        index.add(session("L-n1", "niaj"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        put(Events.EVENT.get("credential_compromise"), Map.of("format", "complex",
+            "session", Map.of("format", "opaque", "id", "IDP-L-m1")), null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-m1", "L-m2")), ended, "the owner's other session ends too");
+        assertTrue(index.contains("L-n1"));
+        // No owner known: only the named session's own.
+        index.add(new MemorySessionIndex.Tracked("L-p1", null, null, "IDP-L-p1", null));
+        put(Events.EVENT.get("account_disabled"), Map.of("format", "complex",
+            "session", Map.of("format", "opaque", "id", "IDP-L-p1")), null);
+        receiver.pollOnce();
+        assertEquals(List.of("L-p1"), ended.get(1));
+        assertTrue(index.contains("L-n1"));
+    }
+
+    @Test
+    void aRevocationDeletesOnlyWhatItReadAndRetriesOnAKeyFailure() {
+        Flaky keys = new Flaky();
+        Failing store = new Failing();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-q1", "quentin"));
+        keys.down = true;
+        assertThrows(IllegalStateException.class, () -> index.takeChecked("L-q1"), "a key failure is reported");
+        keys.down = false;
+        assertTrue(index.contains("L-q1"), "and nothing was deleted unread");
+        String slot = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-q1");
+        store.changing.add(slot);
+        assertThrows(IllegalStateException.class, () -> index.takeChecked("L-q1"), "a session that keeps changing is reported");
+        assertTrue(index.contains("L-q1"));
+        // Through the receiver: the SET is left for redelivery, then applied.
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        String jti = put(Events.EVENT.get("account_disabled"), person("quentin"), null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertFalse(stub.acked.contains(jti) || stub.errs.containsKey(jti));
+        assertTrue(index.contains("L-q1"));
+        store.changing.clear();
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-q1")), ended);
+        assertTrue(stub.acked.contains(jti));
+        // untrack still deletes on a key failure.
+        index.add(session("L-q2", "quentin"));
+        keys.down = true;
+        receiver.untrack("L-q2");
+        keys.down = false;
+        assertFalse(index.contains("L-q2"));
+    }
+
+    @Test
+    void untrackOnAKeyFailureStillSendsRemoveSubjectForThePersonsLastSession() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-r1", "rupert"));
+        index.add(session("L-s1", "sybil"));
+        index.add(session("L-s2", "sybil"));
+        SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> {})
+            .sessionIndex(index).pollIntervalMs(60_000).clock(now::get).log(quiet());
+        receiver.start();
+        receiver.stop();
+        keys.down = true;
+        receiver.untrack("L-r1");
+        receiver.untrack("L-s1");
+        receiver.pollOnce();
+        assertEquals(List.of(), stub.removedSubjects, "who it was cannot be told yet");
+        keys.down = false;
+        receiver.pollOnce();
+        assertEquals(List.of("urn:uuid:rupert"), stub.removedSubjects, "sent for the last session only");
+        receiver.pollOnce();
+        assertEquals(List.of("urn:uuid:rupert"), stub.removedSubjects, "once");
+    }
+
     private static SignalsReceiver.Log quiet() {
         return new SignalsReceiver.Log() {
             public void info(String message) {}
@@ -520,6 +602,8 @@ class RedeliveryTest {
                 "issuer", transmitter.url,
                 "jwks_uri", transmitter.url + "/jwks",
                 "configuration_endpoint", transmitter.url + "/ssf/stream",
+                "add_subject_endpoint", transmitter.url + "/ssf/subjects/add",
+                "remove_subject_endpoint", transmitter.url + "/ssf/subjects/remove",
                 "delivery_methods_supported", List.of("urn:ietf:rfc:8936")
             ));
             return;
@@ -539,6 +623,13 @@ class RedeliveryTest {
             stream.put("aud", "my-app");
             stream.put("delivery", Map.of("method", "urn:ietf:rfc:8936", "endpoint_url", transmitter.url + "/ssf/poll/s1"));
             send(exchange, 201, stream);
+            return;
+        }
+        if (path.startsWith("/ssf/subjects/")) {
+            Map<?, ?> body = (Map<?, ?>) Json.parse(text);
+            Map<?, ?> subject = (Map<?, ?>) body.get("subject");
+            if (path.endsWith("/remove") && subject.get("sub") != null) transmitter.removedSubjects.add(String.valueOf(subject.get("sub")));
+            send(exchange, 200, Map.of());
             return;
         }
         if (path.startsWith("/ssf/poll/")) {
@@ -573,6 +664,7 @@ class RedeliveryTest {
         final List<String> acked = new CopyOnWriteArrayList<>();
         final Map<String, Object> errs = new java.util.concurrent.ConcurrentHashMap<>();
         final Map<String, String> held = new java.util.concurrent.ConcurrentHashMap<>();
+        final List<String> removedSubjects = new CopyOnWriteArrayList<>();
         String url = "";
 
         Transmitter(HttpServer server) { this.server = server; }

@@ -184,7 +184,9 @@ before:
   the event names, or every session of the person when it names none;
 - every other event below is account-wide: it ends every session of the
   person (or, without one, of the address), even when the subject also names a
-  session;
+  session. When the subject names only an identity-provider session, it ends
+  every session of the people who own that session's local sessions, or only
+  that session's own when no owner is known;
 - RISC `sessions-revoked`, `account-disabled`, `account-purged`,
   `credential-compromise`, and `identifier-changed` when `endOn` names it.
 
@@ -208,7 +210,10 @@ acknowledged, but its sessions are already removed, so the redelivery finds
 nothing to report to the callback.
 
 A removal pass goes on past an entry it cannot read or remove, and the failure
-is reported once at the end. Such a failure is local (a key provider outage, a
+is reported once at the end. A revocation deletes only the version of a session
+it read; when the key provider fails it deletes nothing and tries again later.
+`untrack` deletes the session even when it cannot read it, and once it can be
+read, Remove Subject is still sent if that was the person's last session. Such a failure is local (a key provider outage, a
 store that cannot be reached), not a fault in the SET, so the SET is neither
 acknowledged nor refused, and the transmitter delivers it again. Only a SET
 whose signature or contents do not check out is refused.

@@ -390,6 +390,7 @@ public final class SignalsReceiver {
     }
 
     private boolean pollNow() {
+        recheckSubjects();
         sendSubjectCalls();
         applyRetries();
         Object delivery = stream.get("delivery");
@@ -553,7 +554,7 @@ public final class SignalsReceiver {
         List<String> removed = new ArrayList<>();
         for (String localId : sessions) {
             try {
-                forget(localId);
+                forget(localId, true);
                 removed.add(localId);
             } catch (RuntimeException err) {
                 Caught.warn(err);
@@ -721,7 +722,34 @@ public final class SignalsReceiver {
             if (found.failure() != null || !found.ids().isEmpty() || subject.get("email") == null) return found;
         }
         if (subject.get("email") != null) return index.lookup(MemorySessionIndex.Kind.EMAIL, subject.get("email"), bound);
+        if (subject.get("idpSession") != null) return ownersOf(subject.get("idpSession"), bound);
         return new MemorySessionIndex.Found(List.of(), null);
+    }
+
+    /**
+     * For an account-wide event whose subject names only an identity
+     * provider session: every session of the people who own that session's
+     * local sessions (by person, else by address), with the session's own;
+     * only the session's own when no owner is known.
+     */
+    private MemorySessionIndex.Found ownersOf(String idpSession, long bound) {
+        MemorySessionIndex.Found named = index.lookup(MemorySessionIndex.Kind.IDP_SESSION, idpSession, bound);
+        java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>(named.ids());
+        RuntimeException failure = named.failure();
+        java.util.LinkedHashSet<String> people = new java.util.LinkedHashSet<>();
+        java.util.LinkedHashSet<String> addresses = new java.util.LinkedHashSet<>();
+        for (MemorySessionIndex.Tracked session : named.sessions()) {
+            if (session.person() != null && !session.person().isEmpty()) people.add(session.person());
+            else if (session.email() != null && !session.email().isEmpty()) addresses.add(session.email());
+        }
+        List<MemorySessionIndex.Found> more = new ArrayList<>();
+        for (String person : people) more.add(index.lookup(MemorySessionIndex.Kind.PERSON, person, bound));
+        for (String address : addresses) more.add(index.lookup(MemorySessionIndex.Kind.EMAIL, address, bound));
+        for (MemorySessionIndex.Found found : more) {
+            ids.addAll(found.ids());
+            if (failure == null) failure = found.failure();
+        }
+        return new MemorySessionIndex.Found(new ArrayList<>(ids), failure);
     }
 
     private Map<String, Object> discover() {
@@ -888,19 +916,92 @@ public final class SignalsReceiver {
     }
 
     private void forget(String localId) {
+        forget(localId, false);
+    }
+
+    /**
+     * Removes a session and queues Remove Subject for each of its
+     * identifiers no other session holds. A revocation ({@code checked})
+     * deletes only what it read and throws on a key failure, so it is tried
+     * again; untrack deletes the session even when it cannot be read.
+     */
+    private void forget(String localId, boolean checked) {
         synchronized (subjects) {
-            MemorySessionIndex.Tracked record = index.take(localId);
+            MemorySessionIndex.Tracked record = checked ? index.takeChecked(localId) : index.take(localId);
             if (record == null || !addSubjects) return;
-            for (String[] identifier : identifiers(record)) {
-                try {
-                    List<String> others = "email".equals(identifier[0]) ? index.byEmail(identifier[1]) : index.byPerson(identifier[1]);
-                    if (others.isEmpty()) queueSubject(new SubjectCall(false, identifier[0], identifier[1]));
-                } catch (RuntimeException err) {
-                    // The session is removed; whether it was the person's
-                    // last cannot be told now, so no Remove Subject is sent.
-                    Caught.warn(err);
+            for (String[] identifier : identifiers(record)) removeSubjectIfLast(identifier, true);
+        }
+    }
+
+    /**
+     * Queues Remove Subject when no other session holds the identifier. When
+     * that cannot be told now (the index cannot be read), the identifier is
+     * checked again at the next poll; true when it was settled.
+     */
+    private boolean removeSubjectIfLast(String[] identifier, boolean defer) {
+        try {
+            List<String> others = "email".equals(identifier[0]) ? index.byEmail(identifier[1]) : index.byPerson(identifier[1]);
+            if (others.isEmpty()) queueSubject(new SubjectCall(false, identifier[0], identifier[1]));
+            return true;
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            if (defer) {
+                synchronized (subjectChecks) {
+                    subjectChecks.remove(identifier[0] + "\n" + identifier[1]);
+                    subjectChecks.put(identifier[0] + "\n" + identifier[1], identifier);
+                    while (subjectChecks.size() > MAX_SUBJECT_CALLS) {
+                        subjectChecks.remove(subjectChecks.keySet().iterator().next());
+                        log.warn("ssf: too many Remove Subject checks waiting; dropped the oldest");
+                    }
                 }
             }
+            return false;
+        }
+    }
+
+    /** Identifiers whose Remove Subject waits on an index that could not be read; bounded, oldest first. */
+    private final LinkedHashMap<String, String[]> subjectChecks = new LinkedHashMap<>();
+
+    /** Checks the waiting identifiers again; each poll calls it before sending the subject calls. */
+    private void recheckSubjects() {
+        // A session untrack removed without reading it (its key provider
+        // failed): once it can be read, its identifiers are checked too.
+        List<MemorySessionIndex.Tracked> reopened;
+        try {
+            reopened = index.reopenRemoved();
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            reopened = List.of();
+        }
+        if (addSubjects) {
+            for (MemorySessionIndex.Tracked record : reopened) {
+                synchronized (subjects) {
+                    for (String[] identifier : identifiers(record)) removeSubjectIfLast(identifier, true);
+                }
+            }
+        }
+        List<String[]> waiting;
+        synchronized (subjectChecks) {
+            if (subjectChecks.isEmpty()) return;
+            waiting = new ArrayList<>(subjectChecks.values());
+        }
+        for (String[] identifier : waiting) {
+            boolean settled;
+            synchronized (subjects) {
+                settled = removeSubjectIfLast(identifier, false);
+            }
+            if (settled) {
+                synchronized (subjectChecks) {
+                    subjectChecks.remove(identifier[0] + "\n" + identifier[1], identifier);
+                }
+            }
+        }
+    }
+
+    /** How many Remove Subject checks wait (tests). */
+    int subjectChecksPending() {
+        synchronized (subjectChecks) {
+            return subjectChecks.size();
         }
     }
 
