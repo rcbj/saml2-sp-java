@@ -112,8 +112,14 @@ public final class SignalsReceiver {
     /** How long a retry is kept when the session index has no absolute lifetime. */
     private static final long RETRY_FALLBACK_MS = 30L * 24 * 3600 * 1000;
     private volatile LongSupplier clock = System::currentTimeMillis;
-    /** jti to when its removals first failed here; bounded, oldest first. Read and written by the polling thread. */
+    /** jti to when its removals first failed here; bounded, oldest first. */
     private final LinkedHashMap<String, Long> redeliveries = new LinkedHashMap<>();
+    /**
+     * The jtis evicted from {@link #redeliveries}: past the bound, so never
+     * given a fresh window. Bounded the same way; the oldest goes first.
+     */
+    private final java.util.LinkedHashSet<String> evicted = new java.util.LinkedHashSet<>();
+    private int redeliveriesRemembered = REDELIVERIES_REMEMBERED;
     private final RevocationRetries retries = new RevocationRetries(MAX_RETRIES, () -> clock.getAsLong(), new Log() {
         public void info(String message) { log.info(message); }
         public void warn(String message) { log.warn(message); }
@@ -176,6 +182,14 @@ public final class SignalsReceiver {
     /** The clock the redelivery limit and the retry list are measured with (tests). */
     SignalsReceiver clock(LongSupplier clock) {
         this.clock = clock;
+        return this;
+    }
+
+    /** How many first failures are remembered (tests). */
+    SignalsReceiver redeliveriesRemembered(int max) {
+        synchronized (redeliveries) {
+            this.redeliveriesRemembered = max;
+        }
         return this;
     }
 
@@ -576,8 +590,11 @@ public final class SignalsReceiver {
      */
     private boolean leftLongEnough(String jti, Redeliver later) {
         long now = clock.getAsLong();
-        long first = firstFailure(jti, now);
-        if (now - first < MAX_REDELIVERY_AGE_MS) {
+        Long remembered = firstFailure(jti, now);
+        // A jti evicted from the map is past the bound: refused now, bounded
+        // by now since its first failure is no longer known.
+        long first = remembered == null ? now : remembered;
+        if (remembered != null && now - first < MAX_REDELIVERY_AGE_MS) {
             log.warn("ssf: SET " + jti + " is left for redelivery");
             return false;
         }
@@ -599,12 +616,19 @@ public final class SignalsReceiver {
         return true;
     }
 
-    private long firstFailure(String jti, long now) {
+    /** When the jti first failed here, recording now if it is new; null when it was evicted (past the bound). */
+    private Long firstFailure(String jti, long now) {
         synchronized (redeliveries) {
             Long first = redeliveries.get(jti);
             if (first != null) return first;
+            if (evicted.contains(jti)) return null;
             redeliveries.put(jti, now);
-            while (redeliveries.size() > REDELIVERIES_REMEMBERED) redeliveries.remove(redeliveries.keySet().iterator().next());
+            while (redeliveries.size() > redeliveriesRemembered) {
+                String oldest = redeliveries.keySet().iterator().next();
+                redeliveries.remove(oldest);
+                evicted.add(oldest);
+            }
+            while (evicted.size() > redeliveriesRemembered) evicted.remove(evicted.iterator().next());
             return now;
         }
     }
@@ -612,6 +636,7 @@ public final class SignalsReceiver {
     private void forgetRedelivery(String jti) {
         synchronized (redeliveries) {
             if (!redeliveries.isEmpty()) redeliveries.remove(jti);
+            if (!evicted.isEmpty()) evicted.remove(jti);
         }
     }
 

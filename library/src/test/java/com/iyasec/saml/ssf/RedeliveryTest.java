@@ -316,6 +316,57 @@ class RedeliveryTest {
         assertFalse(new RevocationRetries.Retry("t", Map.of("person", "secret-person"), 0, 0).toString().contains("secret-person"));
     }
 
+    @Test
+    void aJtiEvictedFromTheFirstFailuresIsPastTheBound() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-g1", "grace"));
+        index.add(session("L-h1", "heidi"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended).redeliveriesRemembered(1);
+        keys.down = true;
+        String first = put(Events.EVENT.get("account_disabled"), person("grace"), null);
+        receiver.pollOnce();
+        assertFalse(stub.errs.containsKey(first), "left for redelivery");
+        stub.queue.remove(first);
+        String second = put(Events.EVENT.get("account_disabled"), person("heidi"), null);
+        receiver.pollOnce();
+        assertFalse(stub.errs.containsKey(second), "left for redelivery, and the first SET is evicted");
+        stub.queue.put(first, stub.held.get(first));
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(stub.errs.containsKey(first), "evicted: refused at its next delivery, with no fresh window");
+        assertFalse(stub.errs.containsKey(second), "still within its window");
+        assertEquals(List.of("account-disabled"), receiver.retryList().stream()
+            .map(retry -> retry.eventType().substring(retry.eventType().lastIndexOf('/') + 1)).toList());
+        assertEquals("urn:uuid:grace", receiver.retryList().get(0).subject().get("person"));
+    }
+
+    @Test
+    void aPollLogsOnceWhenTheRetryBudgetRunsOut() {
+        List<String> warned = new ArrayList<>();
+        AtomicLong at = new AtomicLong(1000);
+        RevocationRetries list = new RevocationRetries(100, at::get, new SignalsReceiver.Log() {
+            public void info(String message) {}
+            public void warn(String message) { warned.add(message); }
+            public void error(String message) {}
+        });
+        for (int i = 0; i < 5; i++) {
+            list.keep(List.of(new RevocationRetries.Retry("type-" + i, Map.of("person", "p" + i), at.get(), 0)));
+        }
+        list.apply(Long.MAX_VALUE, 2, Long.MAX_VALUE, retry -> false);
+        assertEquals(1, warned.size(), "once per poll");
+        assertTrue(warned.get(0).startsWith("ssf: the retry budget ran out with 3 of 5"));
+        warned.clear();
+        list.apply(Long.MAX_VALUE, 100, Long.MAX_VALUE, retry -> false);
+        assertEquals(List.of(), warned, "the whole list was tried: nothing to log");
+        list.apply(Long.MAX_VALUE, 100, 3, retry -> {
+            at.addAndGet(3);
+            return false;
+        });
+        assertEquals(1, warned.size(), "the time budget logs once too");
+    }
+
     private static SignalsReceiver.Log quiet() {
         return new SignalsReceiver.Log() {
             public void info(String message) {}
@@ -341,7 +392,9 @@ class RedeliveryTest {
         payload.put("iat", iat == null ? now.get() / 1000 : iat);
         payload.put("sub_id", subId);
         payload.put("events", Map.of(type, Map.of("event_timestamp", 1)));
-        stub.queue.put(jti, jws(payload));
+        String token = jws(payload);
+        stub.queue.put(jti, token);
+        stub.held.put(jti, token);
         return jti;
     }
 
@@ -457,6 +510,7 @@ class RedeliveryTest {
         final Map<String, String> queue = new java.util.concurrent.ConcurrentHashMap<>();
         final List<String> acked = new CopyOnWriteArrayList<>();
         final Map<String, Object> errs = new java.util.concurrent.ConcurrentHashMap<>();
+        final Map<String, String> held = new java.util.concurrent.ConcurrentHashMap<>();
         String url = "";
 
         Transmitter(HttpServer server) { this.server = server; }

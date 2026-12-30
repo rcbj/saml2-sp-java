@@ -208,11 +208,14 @@ acknowledged nor refused, and the transmitter delivers it again. Only a SET
 whose signature or contents do not check out is refused.
 
 Redelivery is bounded: 15 minutes from the SET's first failure here, measured
-per `jti` (at most 10,000 `jti`s are remembered). After that the SET is refused,
+per `jti` (at most 10,000 `jti`s are remembered; one that is pushed out counts
+as past the bound and is refused at its next delivery, never given a fresh
+window). After that the SET is refused,
 so it stops coming back, and each removal it still owes is kept on a retry
 list: the event type, the subject, and a bound, the earlier of the SET's `iat`
 and its first failure here. Each poll tries the list again, at most 100 entries
-or 2 seconds per poll, in turn, so every entry gets its turn. A retry removes
+or 2 seconds per poll, in turn, so every entry gets its turn; a poll whose
+budget runs out before the list does logs that once. A retry removes
 only sessions created at or before the bound plus 60 seconds of clock skew, so a
 person who signed in again after the event keeps the new session; a session
 that records no creation time counts as covered and is removed. The list holds

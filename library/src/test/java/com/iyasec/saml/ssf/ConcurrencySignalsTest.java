@@ -265,7 +265,9 @@ class ConcurrencySignalsTest {
             org.junit.jupiter.api.Assertions.assertFalse(receiver.isRunning(), "running is false");
             assertEquals(com.iyasec.pep.EventStream.DOWN, receiver.reportedStream(), "the stream was reported down");
             // Callers of pollOnce(): the owner is held inside the poll until every other caller
-            // is waiting on it (by thread state), so each of them is a waiter.
+            // is waiting on it (by thread state), so each of them is a waiter. The library removed
+            // the session before onEndSessions threw, so it is tracked again for the redelivery.
+            receiver.track("fatal-1", login("fatal"));
             hold.set(true);
             Throwable[] got = new Throwable[4];
             Thread[] callers = new Thread[4];

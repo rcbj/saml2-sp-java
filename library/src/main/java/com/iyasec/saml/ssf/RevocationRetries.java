@@ -82,16 +82,20 @@ final class RevocationRetries {
      */
     void apply(long keepMs, int maxEntries, long maxMs, Predicate<Retry> apply) {
         List<Retry> turn = new ArrayList<>();
+        int waiting;
         synchronized (retries) {
+            waiting = retries.size();
             for (Retry retry : retries.values()) {
                 if (turn.size() >= maxEntries) break;
                 turn.add(retry);
             }
         }
         long started = clock.getAsLong();
+        int tried = 0;
         for (Retry retry : turn) {
             long now = clock.getAsLong();
             if (now - started >= maxMs) break;
+            tried++;
             boolean done = now - retry.since() >= keepMs;
             if (done) {
                 log.warn("ssf: a session removal (" + retry.eventType() + ") kept for retry is older than the cache's lifetime and is dropped");
@@ -108,6 +112,11 @@ final class RevocationRetries {
                 retries.remove(retry.key());
                 if (!done) retries.put(retry.key(), retry);
             }
+        }
+        // Once per poll: the rest wait for the next one, in turn.
+        if (tried < waiting) {
+            log.warn("ssf: the retry budget ran out with " + (waiting - tried) + " of " + waiting
+                + " session removals left for the next poll");
         }
     }
 
