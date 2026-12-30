@@ -161,7 +161,7 @@ class TokenCacheTest {
         rotated.add(new MemorySessionIndex.Tracked("L-new", "p-rot", null, "I-new", null));
         behind.add(new MemorySessionIndex.Tracked("L-old", "p-other", null, "I-old", null));
         assertEquals(CacheSeal.Opened.Status.NO_KEY,
-            CacheSeal.open(rotation(all, index, "k1", "k1"), "saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"),
+            openSession(rotation(all, index, "k1", "k1"), CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"),
                 store.get("saml-session", CacheSeal.slot(rotation(all, index, "k1", "k1"), "saml-session", "L-new"))).status());
         String before = dump(store, SESSION_SPACES);
         assertFalse(behind.contains("L-new"), "it cannot read it");
@@ -191,9 +191,13 @@ class TokenCacheTest {
         String before = dump(store, SESSION_SPACES);
         assertThrows(IllegalStateException.class, () -> outage.contains("L-kms"));
         assertThrows(IllegalStateException.class, () -> outage.byPerson("p-kms"));
-        assertThrows(IllegalStateException.class, () -> outage.take("L-kms"));
         assertEquals(before, dump(store, SESSION_SPACES));
         assertTrue(index.contains("L-kms"));
+        // A removal is the exception: it deletes the session without reading
+        // it, and leaves its names for pruning.
+        assertEquals(null, outage.take("L-kms"));
+        assertFalse(index.contains("L-kms"));
+        assertEquals(List.of(), index.byPerson("p-kms"));
     }
 
     @Test
@@ -226,7 +230,7 @@ class TokenCacheTest {
         assertNull(store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-old")), "deleted at read");
         assertFalse(index.contains("L-idle"), "past the idle timeout");
         assertTrue(index.contains("L-fresh"));
-        Map<String, Object> touched = cast(Json.parse(new String(CacheSeal.open(keys, "saml-session",
+        Map<String, Object> touched = cast(Json.parse(new String(openSession(keys,
             CacheSeal.slot(keys, "saml-session", "L-fresh"), store.get("saml-session", CacheSeal.slot(keys, "saml-session", "L-fresh"))).plaintext(),
             StandardCharsets.UTF_8)));
         assertTrue(((Number) touched.get("lastUsedAt")).longValue() >= now, "the use was written back");
@@ -244,6 +248,9 @@ class TokenCacheTest {
         assertThrows(SamlError.class, () -> Config.TokenCache.from(List.of()));
     }
 
+    /** A sign-in marker for entries written by hand: a session entry is <marker>.<sealed value>. */
+    private static final String SIGNED_IN = "AAAAAAAAAAAAAAAAAAAAAA";
+
     @Test
     void underTheDefaultsAnUntouchedSessionIsStillRevokedDaysLater() {
         CacheStore store = new MemoryCacheStore();
@@ -254,7 +261,7 @@ class TokenCacheTest {
         String slot = CacheSeal.slot(keys, "saml-session", "L-quiet");
         String json = "{\"localId\":\"L-quiet\",\"person\":\"p-quiet\",\"idpSession\":\"I-quiet\",\"createdAt\":"
             + (now - 3 * day) + ",\"lastUsedAt\":" + (now - 3 * day) + "}";
-        store.put("saml-session", slot, CacheSeal.seal(keys, "saml-session", slot, json.getBytes(StandardCharsets.UTF_8)));
+        store.put("saml-session", slot, SIGNED_IN + "." + CacheSeal.seal(keys, "saml-session", slot + "." + SIGNED_IN, json.getBytes(StandardCharsets.UTF_8)));
         for (String[] list : new String[][] {{"saml-session-person", "p-quiet"}, {"saml-session-idp", "I-quiet"}}) {
             String listSlot = CacheSeal.slot(keys, list[0], list[1]);
             store.put(list[0], listSlot, CacheSeal.seal(keys, list[0], listSlot, Json.stringify(List.of(slot)).getBytes(StandardCharsets.UTF_8)));
@@ -266,10 +273,16 @@ class TokenCacheTest {
         assertEquals(0, store.size("saml-session"));
     }
 
+    /** Opens a session entry: <marker>.<value sealed with the marker bound into its slot>. */
+    private static CacheSeal.Opened openSession(CacheKeyProvider keys, String slot, String held) {
+        int dot = held.indexOf('.');
+        return CacheSeal.open(keys, "saml-session", slot + "." + held.substring(0, dot), held.substring(dot + 1));
+    }
+
     private static void write(CacheStore store, CacheKeyProvider keys, String id, long created, long used) {
         String slot = CacheSeal.slot(keys, "saml-session", id);
         String json = "{\"localId\":\"" + id + "\",\"createdAt\":" + created + ",\"lastUsedAt\":" + used + "}";
-        store.put("saml-session", slot, CacheSeal.seal(keys, "saml-session", slot, json.getBytes(StandardCharsets.UTF_8)));
+        store.put("saml-session", slot, SIGNED_IN + "." + CacheSeal.seal(keys, "saml-session", slot + "." + SIGNED_IN, json.getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test

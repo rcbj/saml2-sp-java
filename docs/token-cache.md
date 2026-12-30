@@ -182,6 +182,11 @@ before:
 
 - CAEP `session-revoked`: the session whose identity-provider `SessionIndex`
   the event names, or every session of the person when it names none;
+- every other event below is account-wide: it ends every session of the
+  person (or, without one, of the address), even when the subject also names a
+  session. When the subject names only an identity-provider session, it ends
+  every session of the people who own that session's local sessions, or only
+  that session's own when no owner is known;
 - RISC `sessions-revoked`, `account-disabled`, `account-purged`,
   `credential-compromise`, and `identifier-changed` when `endOn` names it.
 
@@ -193,6 +198,68 @@ CAEP `credential-change` and `token-claims-change` are delivered with the
 sessions they name in `SignalEvent.sessions` but do not end them by default: a
 SAML session has no token to refresh, so removing it would sign the person
 out. Add them with `endOn(...)` to sign out on them.
+
+### When a removal fails here
+
+The receiver removes the sessions from the index first, then calls your
+`EndSessions` callback with every session it removed, even when another
+removal for the same event failed. A callback that throws is logged, and the
+SET is still acknowledged: the sessions are already gone from the index. A
+`VirtualMachineError` from the callback stops the receiver and the SET is not
+acknowledged, but its sessions are already removed, so the redelivery finds
+nothing to report to the callback.
+
+A removal pass goes on past an entry it cannot read or remove, and the failure
+is reported once at the end. A revocation deletes only the version of a session
+it read; when the key provider fails it deletes nothing and tries again later.
+A session listed for the subject that this process cannot read (its key
+provider fails, or it was sealed under a key this process does not hold) is not
+deleted while the SET can still be redelivered: the removal fails and the SET
+comes back. An owner whose session cannot be read yet is found again on
+redelivery. Past the bound, the retry deletes, without reading them, only the
+entries it could not read at the first failure, and only while each still
+carries the sign-in marker it had then; a newer sign-in in the same slot, or an
+unreadable entry it did not see then, is kept. When the list of the subject's
+sessions itself cannot be read here, the SET also comes back; if it still
+cannot be read at the bound, nothing is captured, and the retry deletes nothing
+and stays pending until a delivery or a retry can read the list. The first
+listing read is the capture, and an entry listed after it is kept. A later
+delivery within the bound that reads the list replaces a first capture whose
+list could not be read.
+
+`untrack` deletes the session even when it cannot read it. When Add/Remove
+Subject is on, it keeps the sealed entry in memory (at most 1,000, the oldest
+dropped and logged, none past the absolute lifetime) and reads at most 100 of
+them, or for 2 seconds, at each poll; once one can be read, Remove Subject is
+still sent if that was the person's last session. Such a failure is local (a key provider outage, a
+store that cannot be reached), not a fault in the SET, so the SET is neither
+acknowledged nor refused, and the transmitter delivers it again. Only a SET
+whose signature or contents do not check out is refused.
+
+Redelivery is bounded: 15 minutes from the SET's first failure here, measured
+per `jti` (at most 10,000 `jti`s are remembered; one that is pushed out counts
+as past the bound and is refused at its next delivery, never given a fresh
+window). A SET whose `iat` is more than 15 minutes old is past the bound at its
+first failure. After that the SET is refused,
+so it stops coming back, and each removal it still owes is kept on a retry
+list: the event type, the subject, and a bound, the earlier of the SET's `iat`
+and its first failure here. Each poll tries the list again, at most 100 entries
+or 2 seconds per poll, in turn, so every entry gets its turn; a poll whose
+budget runs out before the list does logs that once. A retry removes
+only sessions created at or before the bound plus 60 seconds of clock skew, so a
+person who signed in again after the event keeps the new session; a session
+that records no creation time counts as covered and is removed. The list holds
+at most 10,000 entries, dropping and logging the oldest, and an entry is dropped
+once it is older than the index's absolute lifetime (30 days when that is off).
+`SignalsReceiver.retriesPending()` says how many wait. The list is in this
+process's memory only.
+
+### One identity provider per index
+
+A session index, and the receiver over it, serve one identity provider: people
+are named by what that provider asserts, and SessionIndex values are its own,
+with no issuer stored beside them. Use an index and a receiver per identity
+provider.
 
 ## Redaction
 
