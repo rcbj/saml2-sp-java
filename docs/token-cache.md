@@ -182,6 +182,9 @@ before:
 
 - CAEP `session-revoked`: the session whose identity-provider `SessionIndex`
   the event names, or every session of the person when it names none;
+- every other event below is account-wide: it ends every session of the
+  person (or, without one, of the address), even when the subject also names a
+  session;
 - RISC `sessions-revoked`, `account-disabled`, `account-purged`,
   `credential-compromise`, and `identifier-changed` when `endOn` names it.
 
@@ -199,7 +202,10 @@ out. Add them with `endOn(...)` to sign out on them.
 The receiver removes the sessions from the index first, then calls your
 `EndSessions` callback with every session it removed, even when another
 removal for the same event failed. A callback that throws is logged, and the
-SET is still acknowledged: the sessions are already gone from the index.
+SET is still acknowledged: the sessions are already gone from the index. A
+`VirtualMachineError` from the callback stops the receiver and the SET is not
+acknowledged, but its sessions are already removed, so the redelivery finds
+nothing to report to the callback.
 
 A removal pass goes on past an entry it cannot read or remove, and the failure
 is reported once at the end. Such a failure is local (a key provider outage, a
@@ -210,7 +216,8 @@ whose signature or contents do not check out is refused.
 Redelivery is bounded: 15 minutes from the SET's first failure here, measured
 per `jti` (at most 10,000 `jti`s are remembered; one that is pushed out counts
 as past the bound and is refused at its next delivery, never given a fresh
-window). After that the SET is refused,
+window). A SET whose `iat` is more than 15 minutes old is past the bound at its
+first failure. After that the SET is refused,
 so it stops coming back, and each removal it still owes is kept on a retry
 list: the event type, the subject, and a bound, the earlier of the SET's `iat`
 and its first failure here. Each poll tries the list again, at most 100 entries

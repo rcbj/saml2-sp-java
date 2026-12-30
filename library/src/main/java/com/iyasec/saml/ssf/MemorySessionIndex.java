@@ -193,7 +193,8 @@ public final class MemorySessionIndex {
     /**
      * Removes {@code localId} and returns it, even when it has already
      * expired. An entry sealed under a key this process does not hold is
-     * removed too (this is a sign-out), and null is returned.
+     * removed too (this is a sign-out), and null is returned, as is one
+     * whose key provider fails: it is removed without being read.
      */
     public Tracked take(String localId) {
         if (localId == null) return null;
@@ -201,7 +202,18 @@ public final class MemorySessionIndex {
         while (true) {
             String held = store.get(SESSIONS, slot);
             if (held == null) return null;
-            Entry entry = open(SESSIONS, slot, held);
+            Entry entry;
+            try {
+                entry = open(SESSIONS, slot, held);
+            } catch (RuntimeException err) {
+                // The key provider failed: the session is removed without
+                // being read (compare-and-set on what was held), and its
+                // names are left for find() to prune, so a removal never
+                // fails on a key problem.
+                Caught.warn(err);
+                if (store.compareAndSet(SESSIONS, slot, held, null)) return null;
+                continue;
+            }
             if (store.compareAndSet(SESSIONS, slot, held, null)) {
                 if (entry == null || entry == UNREADABLE) return null;
                 unindex(entry.session, slot, null);
@@ -391,7 +403,7 @@ public final class MemorySessionIndex {
         Entry entry = open(SESSIONS, slot, held);
         if (entry == null || entry == UNREADABLE) return null;
         boolean ended = (entry.session.expiresAt != null && entry.session.expiresAt.toEpochMilli() <= now)
-            || (absoluteMs > 0 && now - entry.createdAt >= absoluteMs)
+            || (absoluteMs > 0 && (entry.createdAt < 0 || now - entry.createdAt >= absoluteMs))
             || (idleMs > 0 && now - entry.lastUsedAt >= idleMs);
         if (!ended) return entry;
         if (store.compareAndSet(SESSIONS, slot, held, null)) unindex(entry.session, slot, null);

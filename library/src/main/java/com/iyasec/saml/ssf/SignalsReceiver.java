@@ -541,7 +541,7 @@ public final class SignalsReceiver {
                 }
             }
         }
-        if (!unapplied.isEmpty()) throw new Redeliver(unappliedCause, unapplied);
+        if (!unapplied.isEmpty()) throw new Redeliver(unappliedCause, unapplied, iatMs(payload.get("iat")));
     }
 
     /** The sessions a removal pass removed, and the first failure it went on past. */
@@ -594,7 +594,11 @@ public final class SignalsReceiver {
         // A jti evicted from the map is past the bound: refused now, bounded
         // by now since its first failure is no longer known.
         long first = remembered == null ? now : remembered;
-        if (remembered != null && now - first < MAX_REDELIVERY_AGE_MS) {
+        // A SET issued more than the bound ago is past it too, however
+        // recently it first failed here: that covers a jti no longer
+        // remembered at all. One without an iat goes by its first failure.
+        boolean oldIat = later.iatMs >= 0 && now - later.iatMs > MAX_REDELIVERY_AGE_MS;
+        if (remembered != null && now - first < MAX_REDELIVERY_AGE_MS && !oldIat) {
             log.warn("ssf: SET " + jti + " is left for redelivery");
             return false;
         }
@@ -647,6 +651,13 @@ public final class SignalsReceiver {
         return ms >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) ms;
     }
 
+    /** The SET's iat in epoch ms, or -1 without a usable one. */
+    private static long iatMs(Object iat) {
+        if (!(iat instanceof Number seconds) || iat instanceof Boolean || !Double.isFinite(seconds.doubleValue())) return -1;
+        double ms = seconds.doubleValue() * 1000;
+        return ms < 0 ? -1 : ms >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) ms;
+    }
+
     private static long plusSkew(long ms) {
         return ms >= Long.MAX_VALUE - REVOCATION_SKEW_MS ? Long.MAX_VALUE : ms + REVOCATION_SKEW_MS;
     }
@@ -675,10 +686,17 @@ public final class SignalsReceiver {
     static final class Redeliver extends RuntimeException {
         private static final long serialVersionUID = 1L;
         final transient List<RevocationRetries.Retry> unapplied;
+        /** The SET's iat in epoch ms, or -1 when it has none (or it is not known). */
+        final long iatMs;
 
         Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied) {
+            this(cause, unapplied, -1);
+        }
+
+        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied, long iatMs) {
             super("left for redelivery", cause);
             this.unapplied = unapplied;
+            this.iatMs = iatMs;
         }
     }
 
@@ -692,11 +710,16 @@ public final class SignalsReceiver {
         if (eventType.equals(Events.EVENT.get("verification")) || eventType.equals(Events.EVENT.get("stream_updated"))) {
             return new MemorySessionIndex.Found(List.of(), null);
         }
-        if (subject.get("idpSession") != null) {
-            MemorySessionIndex.Found found = index.lookup(MemorySessionIndex.Kind.IDP_SESSION, subject.get("idpSession"), bound);
-            if (found.failure() != null || !found.ids().isEmpty() || eventType.equals(Events.EVENT.get("session_revoked"))) return found;
+        // Only CAEP session-revoked is about one session; an account-wide
+        // event ends every session of the person, whatever session the
+        // subject also names.
+        if (eventType.equals(Events.EVENT.get("session_revoked")) && subject.get("idpSession") != null) {
+            return index.lookup(MemorySessionIndex.Kind.IDP_SESSION, subject.get("idpSession"), bound);
         }
-        if (subject.get("person") != null) return index.lookup(MemorySessionIndex.Kind.PERSON, subject.get("person"), bound);
+        if (subject.get("person") != null) {
+            MemorySessionIndex.Found found = index.lookup(MemorySessionIndex.Kind.PERSON, subject.get("person"), bound);
+            if (found.failure() != null || !found.ids().isEmpty() || subject.get("email") == null) return found;
+        }
         if (subject.get("email") != null) return index.lookup(MemorySessionIndex.Kind.EMAIL, subject.get("email"), bound);
         return new MemorySessionIndex.Found(List.of(), null);
     }

@@ -367,6 +367,68 @@ class RedeliveryTest {
         assertEquals(1, warned.size(), "the time budget logs once too");
     }
 
+    @Test
+    void anAccountWideEventEndsEverySessionOfThePerson() {
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), CacheKeyProvider.random()).clock(clock);
+        index.add(session("L-i1", "ivan"));
+        index.add(session("L-i2", "ivan"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        Map<String, Object> complex = Map.of("format", "complex",
+            "user", Map.of("format", "iss_sub", "sub", "urn:uuid:ivan"),
+            "session", Map.of("format", "opaque", "id", "IDP-L-i1"));
+        put(Events.EVENT.get("account_disabled"), complex, null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-i1", "L-i2")), ended, "every session of the person, not only the one named");
+        index.add(session("L-i3", "ivan"));
+        index.add(session("L-i4", "ivan"));
+        put(Events.EVENT.get("session_revoked"), Map.of("format", "complex",
+            "user", Map.of("format", "iss_sub", "sub", "urn:uuid:ivan"),
+            "session", Map.of("format", "opaque", "id", "IDP-L-i3")), null);
+        receiver.pollOnce();
+        assertEquals(List.of("L-i3"), ended.get(1), "session-revoked ends only the session it names");
+        assertTrue(index.contains("L-i4"));
+    }
+
+    @Test
+    void untrackRemovesASessionWhoseKeyProviderFails() {
+        Flaky keys = new Flaky();
+        CacheStore store = new MemoryCacheStore();
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-j1", "judy"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.url, (ids, event) -> ended.add(ids))
+            .sessionIndex(index).pollIntervalMs(60_000).clock(now::get).log(quiet());
+        keys.down = true;
+        assertEquals(null, index.take("L-j1"), "removed without being read");
+        index.add(session("L-j2", "judy"));
+        receiver.untrack("L-j2");
+        String slot = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-j1");
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, slot));
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-j2")));
+        keys.down = false;
+        assertFalse(index.contains("L-j1"));
+        assertEquals(List.of(), index.byPerson("urn:uuid:judy"), "its names are left for pruning and name no session");
+    }
+
+    @Test
+    void aSetIssuedLongerAgoThanTheBoundIsPastItAtItsFirstFailure() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-k1", "kim"));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        keys.down = true;
+        long old = (now.get() - SignalsReceiver.MAX_REDELIVERY_AGE_MS - 1000) / 1000;
+        String jti = put(Events.EVENT.get("account_disabled"), person("kim"), null, old);
+        String recent = put(Events.EVENT.get("account_disabled"), person("kim"), null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertTrue(stub.errs.containsKey(jti), "refused at its first failure");
+        assertFalse(stub.errs.containsKey(recent), "a recent SET is still left for redelivery");
+        assertEquals(1, receiver.retriesPending());
+    }
+
     private static SignalsReceiver.Log quiet() {
         return new SignalsReceiver.Log() {
             public void info(String message) {}
