@@ -22,16 +22,26 @@ final class RevocationRetries {
     /**
      * One removal: its event type, its subject, when it was first kept, and
      * the latest session creation time it reaches (epoch ms). Only sessions
-     * created at or before {@code boundMs} are removed by it.
+     * created at or before {@code boundMs} are removed by it, and of the
+     * entries it could not read, only those it captured at its first failure
+     * (slot to sign-in marker).
      */
-    record Retry(String eventType, Map<String, String> subject, long since, long boundMs) {
+    record Retry(String eventType, Map<String, String> subject, long since, long boundMs, Map<String, String> captured) {
+        Retry(String eventType, Map<String, String> subject, long since, long boundMs) {
+            this(eventType, subject, since, boundMs, Map.of());
+        }
+
+        /** The most unreadable entries one retry captures; one beyond is kept, never deleted unread. */
+        static final int CAPTURED_MAX = 1000;
+
         String key() {
             return eventType + "\n" + subject;
         }
 
         @Override
         public String toString() {
-            return "Retry[eventType=" + eventType + ", subject=<redacted>, since=" + since + ", boundMs=" + boundMs + "]";
+            return "Retry[eventType=" + eventType + ", subject=<redacted>, since=" + since + ", boundMs=" + boundMs
+                + ", captured=" + captured.size() + "]";
         }
     }
 
@@ -54,7 +64,7 @@ final class RevocationRetries {
                 Retry before = retries.remove(retry.key());
                 Retry kept = before == null ? retry
                     : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
-                        Math.max(before.boundMs(), retry.boundMs()));
+                        Math.max(before.boundMs(), retry.boundMs()), union(before.captured(), retry.captured()));
                 retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {
@@ -71,6 +81,15 @@ final class RevocationRetries {
                 retries.remove(oldest);
             }
         }
+    }
+
+    private static Map<String, String> union(Map<String, String> one, Map<String, String> other) {
+        Map<String, String> out = new LinkedHashMap<>(one);
+        for (Map.Entry<String, String> entry : other.entrySet()) {
+            if (out.size() >= Retry.CAPTURED_MAX) break;
+            out.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+        return out;
     }
 
     /**

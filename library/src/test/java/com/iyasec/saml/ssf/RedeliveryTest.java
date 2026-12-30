@@ -4,6 +4,7 @@ package com.iyasec.saml.ssf;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -223,7 +224,7 @@ class RedeliveryTest {
         String slot = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-d1");
         // An entry that records no creation time.
         String json = "{\"localId\":\"L-d1\",\"person\":\"urn:uuid:dave\",\"lastUsedAt\":" + now.get() + "}";
-        store.put(MemorySessionIndex.SESSIONS, slot, CacheSeal.seal(keys, MemorySessionIndex.SESSIONS, slot, json.getBytes(StandardCharsets.UTF_8)));
+        store.put(MemorySessionIndex.SESSIONS, slot, MemorySessionIndex.sealedSession(keys, slot, json));
         index.add(session("L-d2", "dave"));
         assertEquals(List.of("L-d1"), index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:dave", now.get() - 1).ids());
         assertEquals(List.of("L-d1", "L-d2"), index.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:dave", now.get()).ids());
@@ -509,6 +510,166 @@ class RedeliveryTest {
         assertEquals(List.of("urn:uuid:rupert"), stub.removedSubjects, "sent for the last session only");
         receiver.pollOnce();
         assertEquals(List.of("urn:uuid:rupert"), stub.removedSubjects, "once");
+    }
+
+    /** Two key sets over one store: {@code both} holds k1 and k2 (current k2), {@code older} only k1. */
+    private static final class Rotated {
+        final byte[] k1 = key();
+        final byte[] k2 = key();
+        final byte[] slots = key();
+        final CacheKeyProvider both = CacheKeyProvider.of(Map.of("k1", k1, "k2", k2), "k2", slots);
+        final CacheKeyProvider bothOnK1 = CacheKeyProvider.of(Map.of("k1", k1, "k2", k2), "k1", slots);
+        final CacheKeyProvider older = CacheKeyProvider.of(Map.of("k1", k1), "k1", slots);
+    }
+
+    @Test
+    void withinTheBoundASessionThatCannotBeReadIsKeptAndTheSetComesBack() {
+        Rotated keys = new Rotated();
+        CacheStore store = new MemoryCacheStore();
+        new MemorySessionIndex(store, keys.both).clock(clock).add(session("L-u1", "uma"));
+        new MemorySessionIndex(store, keys.bothOnK1).clock(clock).add(session("L-u2", "uma"));
+        MemorySessionIndex here = new MemorySessionIndex(store, keys.older).clock(clock);
+        String unread = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-u1");
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(here, ended);
+        String jti = put(Events.EVENT.get("account_disabled"), person("uma"), null);
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-u2")), ended, "the readable session ends");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, unread), "the unreadable one is kept");
+        assertFalse(stub.acked.contains(jti) || stub.errs.containsKey(jti), "and the SET comes back");
+    }
+
+    @Test
+    void pastTheBoundOnlyTheSignInsCapturedAtTheFirstFailureAreDeleted() {
+        Rotated keys = new Rotated();
+        CacheStore store = new MemoryCacheStore();
+        MemorySessionIndex there = new MemorySessionIndex(store, keys.both).clock(clock);
+        there.add(session("L-u1", "uma"));
+        there.add(session("L-u3", "uma"));
+        new MemorySessionIndex(store, keys.bothOnK1).clock(clock).add(session("L-u2", "uma"));
+        MemorySessionIndex here = new MemorySessionIndex(store, keys.older).clock(clock);
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(here, ended);
+        String jti = put(Events.EVENT.get("account_disabled"), person("uma"), null);
+        receiver.pollOnce();
+        now.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending(), "refused at the bound, its removal kept");
+        assertEquals(2, receiver.retryList().get(0).captured().size(), "with the two entries it could not read at first");
+        // Before the retry: L-u3 signs in again, and L-u4 signs in for the first time.
+        String u3 = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-u3");
+        String u3Before = MemorySessionIndex.marker(store.get(MemorySessionIndex.SESSIONS, u3));
+        there.add(session("L-u3", "uma"));
+        there.add(session("L-u4", "uma"));
+        assertNotEquals(u3Before, MemorySessionIndex.marker(store.get(MemorySessionIndex.SESSIONS, u3)), "a new sign-in, a new marker");
+        receiver.pollOnce();
+        assertTrue(stub.errs.containsKey(jti));
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-u1")),
+            "the captured sign-in is deleted unread");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, u3), "the newer sign-in in its slot is kept");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-u4")),
+            "one it did not capture is kept");
+        assertEquals(0, receiver.retriesPending(), "and that is not a failure");
+    }
+
+    @Test
+    void aMarkerIsKeptByATouchAndBoundIntoTheSeal() {
+        CacheStore store = new MemoryCacheStore();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
+        MemorySessionIndex index = new MemorySessionIndex(store, keys).clock(clock);
+        index.add(session("L-t1", "trent"));
+        index.add(session("L-t2", "trent"));
+        String t1 = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-t1");
+        String t2 = CacheSeal.slot(keys, MemorySessionIndex.SESSIONS, "L-t2");
+        String marker = MemorySessionIndex.marker(store.get(MemorySessionIndex.SESSIONS, t1));
+        assertNotNull(marker);
+        now.addAndGet(120_000);
+        assertTrue(index.contains("L-t1"));
+        assertEquals(marker, MemorySessionIndex.marker(store.get(MemorySessionIndex.SESSIONS, t1)), "a touch keeps it");
+        String other = MemorySessionIndex.marker(store.get(MemorySessionIndex.SESSIONS, t2));
+        String moved = other + store.get(MemorySessionIndex.SESSIONS, t1).substring(marker.length());
+        store.put(MemorySessionIndex.SESSIONS, t1, moved);
+        assertFalse(index.contains("L-t1"), "an entry under another marker does not open");
+    }
+
+    @Test
+    void takeCheckedRefusesAnEntryItHasNoKeyFor() {
+        Rotated keys = new Rotated();
+        CacheStore store = new MemoryCacheStore();
+        new MemorySessionIndex(store, keys.both).clock(clock).add(session("L-v1", "victor"));
+        MemorySessionIndex here = new MemorySessionIndex(store, keys.older).clock(clock);
+        assertThrows(IllegalStateException.class, () -> here.takeChecked("L-v1"));
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-v1")));
+        // take() of the same entry removes it, and keeps it to be read later.
+        assertEquals(null, here.take("L-v1", true));
+        assertEquals(1, here.removedUnreadPending());
+        assertEquals(List.of(), here.reopenRemoved(), "still no key here");
+        assertEquals(1, here.removedUnreadPending(), "so it waits");
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-v1")));
+    }
+
+    @Test
+    void anOwnerIsFoundByAddressWhenItsSessionNamesNoPerson() {
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), CacheKeyProvider.random()).clock(clock);
+        index.add(new MemorySessionIndex.Tracked("L-w1", null, "olga@example.com", "IDP-L-w1", null));
+        index.add(new MemorySessionIndex.Tracked("L-w2", null, "olga@example.com", "IDP-L-w2", null));
+        index.add(new MemorySessionIndex.Tracked("L-w3", null, "peggy@example.com", "IDP-L-w3", null));
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(index, ended);
+        put(Events.EVENT.get("credential_compromise"), Map.of("format", "complex",
+            "session", Map.of("format", "opaque", "id", "IDP-L-w1")), null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-w1", "L-w2")), ended);
+        assertTrue(index.contains("L-w3"));
+    }
+
+    @Test
+    void sessionsRemovedUnreadAreBoundedReadInBudgetsAndDropped() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        for (int i = 0; i < MemorySessionIndex.REMOVED_UNREAD_MAX + 1; i++) index.add(session("L-x" + i, "x" + i));
+        keys.down = true;
+        for (int i = 0; i < MemorySessionIndex.REMOVED_UNREAD_MAX + 1; i++) assertEquals(null, index.take("L-x" + i, true));
+        assertEquals(MemorySessionIndex.REMOVED_UNREAD_MAX, index.removedUnreadPending(), "bounded");
+        assertEquals(1, index.removedUnreadDropped(), "the oldest dropped");
+        assertEquals(List.of(), index.reopenRemoved(), "the provider still fails: stops at once");
+        assertEquals(MemorySessionIndex.REMOVED_UNREAD_MAX, index.removedUnreadPending());
+        keys.down = false;
+        assertEquals(MemorySessionIndex.REOPEN_PER_CALL, index.reopenRemoved().size(), "a budget per call");
+        assertEquals(MemorySessionIndex.REMOVED_UNREAD_MAX - MemorySessionIndex.REOPEN_PER_CALL, index.removedUnreadPending());
+        index.absoluteLifetimeSec(1);
+        now.addAndGet(1000);
+        assertEquals(List.of(), index.reopenRemoved(), "older than the lifetime: dropped, not read");
+        assertEquals(MemorySessionIndex.REMOVED_UNREAD_MAX - 2 * MemorySessionIndex.REOPEN_PER_CALL, index.removedUnreadPending());
+    }
+
+    @Test
+    void theReceiverKeepsSessionsRemovedUnreadOnlyForRemoveSubjectAndLogsADropOnce() {
+        Flaky keys = new Flaky();
+        MemorySessionIndex index = new MemorySessionIndex(new MemoryCacheStore(), keys).clock(clock);
+        index.add(session("L-y0", "yan"));
+        SignalsReceiver off = receiver(index, new ArrayList<>());
+        keys.down = true;
+        off.untrack("L-y0");
+        assertEquals(0, index.removedUnreadPending(), "without Add/Remove Subject nothing is kept");
+        keys.down = false;
+        for (int i = 0; i < MemorySessionIndex.REMOVED_UNREAD_MAX + 1; i++) index.add(session("L-y" + (i + 1), "y" + i));
+        List<String> warned = new CopyOnWriteArrayList<>();
+        SignalsReceiver on = new SignalsReceiver(stub.url, (ids, event) -> {})
+            .sessionIndex(index).pollIntervalMs(60_000).clock(now::get).log(new SignalsReceiver.Log() {
+                public void info(String message) {}
+                public void warn(String message) { warned.add(message); }
+                public void error(String message) {}
+            });
+        on.start();
+        on.stop();
+        keys.down = true;
+        for (int i = 0; i < MemorySessionIndex.REMOVED_UNREAD_MAX + 1; i++) on.untrack("L-y" + (i + 1));
+        assertEquals(MemorySessionIndex.REMOVED_UNREAD_MAX, index.removedUnreadPending());
+        on.pollOnce();
+        on.pollOnce();
+        assertEquals(1, warned.stream().filter(line -> line.contains("removed unread were dropped")).count(), "logged once");
     }
 
     private static SignalsReceiver.Log quiet() {

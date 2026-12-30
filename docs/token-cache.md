@@ -212,8 +212,20 @@ nothing to report to the callback.
 A removal pass goes on past an entry it cannot read or remove, and the failure
 is reported once at the end. A revocation deletes only the version of a session
 it read; when the key provider fails it deletes nothing and tries again later.
-`untrack` deletes the session even when it cannot read it, and once it can be
-read, Remove Subject is still sent if that was the person's last session. Such a failure is local (a key provider outage, a
+A session listed for the subject that this process cannot read (its key
+provider fails, or it was sealed under a key this process does not hold) is not
+deleted while the SET can still be redelivered: the removal fails and the SET
+comes back. An owner whose session cannot be read yet is found again on
+redelivery. Past the bound, the retry deletes, without reading them, only the
+entries it could not read at the first failure, and only while each still
+carries the sign-in marker it had then; a newer sign-in in the same slot, or an
+unreadable entry it did not see then, is kept.
+
+`untrack` deletes the session even when it cannot read it. When Add/Remove
+Subject is on, it keeps the sealed entry in memory (at most 1,000, the oldest
+dropped and logged, none past the absolute lifetime) and reads at most 100 of
+them, or for 2 seconds, at each poll; once one can be read, Remove Subject is
+still sent if that was the person's last session. Such a failure is local (a key provider outage, a
 store that cannot be reached), not a fault in the SET, so the SET is neither
 acknowledged nor refused, and the transmitter delivers it again. Only a SET
 whose signature or contents do not check out is refused.
@@ -235,6 +247,13 @@ at most 10,000 entries, dropping and logging the oldest, and an entry is dropped
 once it is older than the index's absolute lifetime (30 days when that is off).
 `SignalsReceiver.retriesPending()` says how many wait. The list is in this
 process's memory only.
+
+### One identity provider per index
+
+A session index, and the receiver over it, serve one identity provider: people
+are named by what that provider asserts, and SessionIndex values are its own,
+with no issuer stored beside them. Use an index and a receiver per identity
+provider.
 
 ## Redaction
 
