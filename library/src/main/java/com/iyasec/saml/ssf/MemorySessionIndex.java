@@ -491,6 +491,9 @@ public final class MemorySessionIndex {
         List<Tracked> sessions = new ArrayList<>();
         Map<String, String> unreadable = new LinkedHashMap<>();
         RuntimeException entryFailure = null;
+        // A listed session that could not be fetched leaves the listing
+        // incomplete: it is not counted as read.
+        boolean fetched = true;
         List<String> listed;
         try {
             listed = list(namespace, listSlot, store.get(namespace, listSlot));
@@ -528,7 +531,10 @@ public final class MemorySessionIndex {
                 if (held != null && marker(held) != null) {
                     unreadable.put(slot, marker(held));
                     if (entryFailure == null) entryFailure = err;
-                } else if (failure == null) failure = err;
+                } else {
+                    fetched = false;
+                    if (failure == null) failure = err;
+                }
             }
         }
         for (String slot : absent) {
@@ -545,7 +551,7 @@ public final class MemorySessionIndex {
                 if (failure == null) failure = err;
             }
         }
-        return new Found(out, failure, sessions, unreadable, entryFailure, true);
+        return new Found(out, failure, sessions, unreadable, entryFailure, fetched);
     }
 
     /**

@@ -621,6 +621,39 @@ class RedeliveryTest {
     }
 
     @Test
+    void aListingWithASessionThatCouldNotBeFetchedIsNotACapture() {
+        Rotated keys = new Rotated();
+        Failing store = new Failing();
+        new MemorySessionIndex(store, keys.both).clock(clock).add(session("L-a1", "alba"));
+        MemorySessionIndex onK1 = new MemorySessionIndex(store, keys.bothOnK1).clock(clock);
+        onK1.add(session("L-a2", "alba"));
+        onK1.add(session("L-a3", "alba"));
+        MemorySessionIndex here = new MemorySessionIndex(store, keys.older).clock(clock);
+        String a1 = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-a1");
+        store.unreadable.add(CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-a3"));
+        assertFalse(here.lookup(MemorySessionIndex.Kind.PERSON, "urn:uuid:alba", Long.MAX_VALUE).listRead(),
+            "a listed session that could not be fetched: the listing is not read");
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(here, ended);
+        put(Events.EVENT.get("account_disabled"), person("alba"), null);
+        receiver.pollOnce();
+        assertEquals(List.of(List.of("L-a2")), ended);
+        now.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending());
+        assertFalse(receiver.retryList().get(0).listed(), "not a capture");
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending(), "pending while a listed session cannot be fetched");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, a1), "and nothing is deleted unread");
+        store.unreadable.clear();
+        receiver.pollOnce();
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, a1), "the first complete listing is the capture");
+        assertFalse(here.contains("L-a3"));
+        assertEquals(0, receiver.retriesPending());
+    }
+
+    @Test
     void aMarkerIsKeptByATouchAndBoundIntoTheSeal() {
         CacheStore store = new MemoryCacheStore();
         CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());
