@@ -133,7 +133,7 @@ One `ServiceProvider`, one `MemoryReplayCache`, one `MemorySessionIndex` and one
 
 Not shared, or set up before sharing:
 
-- The `SignalsReceiver` builder setters (`tls`, `headers`, `eventsRequested`, `endOn`, `sessionIndex`, `subjectAttribute`, `pollIntervalMs`, `pep`, `addSubjects`, `log`, ...) configure it; call them before `start()` and not afterwards. `on(...)` may be called at any time.
+- The `SignalsReceiver` builder setters (`tls`, `headers`, `eventsRequested`, `endOn`, `sessionIndex`, `subjectAttribute`, `pollIntervalMs`, `pep`, `addSubjects`, `log`, ...) configure it; call them before `start()` and not afterwards. `pollIntervalMs` and `maxEvents` must be at least 1; a failed poll is retried after at least one second. An exception from `onEndSessions` or a handler is logged and the SET is still acknowledged. `on(...)` may be called at any time.
 - `SamlLogin`, `LoginRequest`, `LoginOptions` and `SignalEvent` are plain values for one request or one event; do not change one another thread is reading.
 - Your `EndSessions` callback and event handlers run on the receiver's thread (or the thread calling `pollOnce`) while request threads serve pages, so the state they touch must be thread-safe.
 
@@ -145,7 +145,7 @@ Not shared, or set up before sharing:
 docker build --target test .
 ```
 
-The suite runs in a container. The tests sign, encrypt, and decrypt with the JDK and Apache Santuario exclusive canonicalization. Security Event Tokens are verified by `JwsAlgorithms` ([Signature algorithms](docs/algorithms.md#signature-algorithms)); Nimbus JOSE only parses JSON. They include a stub identity provider and a stub transmitter. The stub tests do not start iya-sts. Java 17.
+The suite runs in a container. The tests sign, encrypt, and decrypt with the JDK, Apache Santuario and Bouncy Castle. Security Event Tokens are parsed and verified by Nimbus JOSE+JWT, and XML signatures and encryption by Apache Santuario; the post-quantum algorithms neither has released yet run on this library's own code behind the same interfaces ([Signature algorithms](docs/algorithms.md#signature-algorithms), the Provider column). They include a stub identity provider and a stub transmitter. The stub tests do not start iya-sts. Java 17.
 
 The suite includes `TrustChainTest`, which runs the install script's trust-chain code (Python and the openssl CLI, installed in the `test` stage) against an HTTPS stub on a four-certificate chain, and checks the library trusts the stub through the file it wrote, trusts a reissued leaf from the same CA, and refuses a forged leaf followed by the real CA certificates and the right chain under the wrong host name.
 
