@@ -77,7 +77,7 @@ class SigningAlgorithmsTest {
         String digestUri = Xml.attr(Xml.children(reference, Xml.DS, "DigestMethod").get(0), "Algorithm");
         assertEquals(SpKey.digestFor(method), digestUri);
         byte[] value = Base64.getMimeDecoder().decode(Xml.children(signature, Xml.DS, "SignatureValue").get(0).getTextContent());
-        if (!XmlSignature.verifyValue(certificate, VERIFIER.get(method), XmlSignature.canonicalize(signedInfo, XmlSignature.EXC_C14N, null), value)) return false;
+        if (!verifies(certificate, method, XmlSignature.canonicalize(signedInfo, XmlSignature.EXC_C14N, null), value)) return false;
         root.removeChild(signature);
         try {
             byte[] digest = java.security.MessageDigest.getInstance(XmlSignature.DIGEST_ALGORITHMS.get(digestUri)).digest(XmlSignature.canonicalize(root, XmlSignature.EXC_C14N, null));
@@ -93,7 +93,32 @@ class SigningAlgorithmsTest {
         String signed = query.substring(0, at);
         assertTrue(signed.endsWith("&SigAlg=" + java.net.URLEncoder.encode(method, StandardCharsets.UTF_8)), signed);
         byte[] signature = Base64.getDecoder().decode(URLDecoder.decode(query.substring(at + "&Signature=".length()), StandardCharsets.UTF_8));
-        return XmlSignature.verifyValue(certificate, VERIFIER.get(method), signed.getBytes(StandardCharsets.UTF_8), signature);
+        return verifies(certificate, method, signed.getBytes(StandardCharsets.UTF_8), signature);
+    }
+
+    /**
+     * A method this library also accepts is verified by XmlSignature.verifyValue; the two it
+     * signs with and does not accept on a received message (ecdsa-sha512, slh-dsa-shake-128s)
+     * are verified here, independently, since the library refuses them.
+     */
+    static boolean verifies(X509Certificate certificate, String method, byte[] data, byte[] value) {
+        if (XmlSignature.SIGNATURE_ALGORITHMS.containsKey(method)) return XmlSignature.verifyValue(certificate, VERIFIER.get(method), data, value);
+        assertFalse(XmlSignature.verifyValue(certificate, VERIFIER.get(method), data, value), method + " is not accepted on a received message");
+        try {
+            if (SpKey.ECDSA_SHA512.equals(method)) {
+                java.security.Signature verifier = java.security.Signature.getInstance("SHA512withECDSAinP1363Format");
+                verifier.initVerify(certificate.getPublicKey());
+                verifier.update(data);
+                return verifier.verify(value);
+            }
+            if (SpKey.SLH_DSA_SHAKE_128S.equals(method)) {
+                byte[] raw = org.bouncycastle.asn1.x509.SubjectPublicKeyInfo.getInstance(certificate.getPublicKey().getEncoded()).getPublicKeyData().getOctets();
+                return JwsAlgorithms.verifySlhDsa("SLH-DSA-SHAKE-128s", raw, data, value);
+            }
+        } catch (Exception err) {
+            throw new IllegalStateException(err);
+        }
+        throw new IllegalStateException("no independent verifier for " + method);
     }
 
     /** Every SignatureMethod offered has a passing sign-and-verify case on every message (the guard). */

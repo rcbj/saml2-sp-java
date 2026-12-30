@@ -4,7 +4,7 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.10.0-eclipse-temurin-27 AS test
+FROM maven:3.10.2-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code: python3, and the
 # openssl CLI it reads certificate names with. com.iyasec:iya-pep 0.1.0 comes
 # from Maven Central, by version, like every other dependency.
@@ -19,9 +19,11 @@ COPY demo/src demo/src
 COPY demo/public demo/public
 COPY scripts scripts
 COPY demo/saml.json demo/saml.json
+# AlgorithmTableTest checks the Provider column of the algorithms page against the table.
+COPY docs/algorithms.md docs/algorithms.md
 RUN mvn -B test
 
-FROM maven:3.10.0-eclipse-temurin-27 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
@@ -33,7 +35,7 @@ FROM eclipse-temurin:25-jre
 WORKDIR /app
 # The demo's jar under the name the image has always run, and beside it every
 # runtime dependency, the library jar among them (com.iyasec.saml.Cli is there).
-COPY --from=build /src/demo/target/saml2-sp-demo-0.1.1.jar /app/saml2-sp.jar
+COPY --from=build /src/demo/target/saml2-sp-demo.jar /app/saml2-sp.jar
 COPY --from=build /src/demo/target/dependency /app/dependency
 # The demo, and with it idpCa's file: demo/generated/idp-ca.pem, the iya-sts
 # listener CA trust chain scripts/configure_iya_sts.py saved. The image trusts

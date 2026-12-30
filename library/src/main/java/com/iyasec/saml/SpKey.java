@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 package com.iyasec.saml;
 
+import com.iyasec.saml.crypto.AlgorithmTable;
+import com.iyasec.saml.crypto.IyaXmlProvider;
+import com.iyasec.saml.crypto.XmlProvider;
 import java.math.BigInteger;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
-import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Arrays;
@@ -20,7 +22,6 @@ import org.bouncycastle.asn1.sec.SECObjectIdentifiers;
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
-import org.bouncycastle.crypto.Digest;
 import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.ECNamedDomainParameters;
 import org.bouncycastle.crypto.params.ECPrivateKeyParameters;
@@ -28,16 +29,11 @@ import org.bouncycastle.crypto.params.ECPublicKeyParameters;
 import org.bouncycastle.crypto.params.MLDSAParameters;
 import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters;
 import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters;
-import org.bouncycastle.crypto.params.ParametersWithRandom;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
 import org.bouncycastle.crypto.params.SLHDSAParameters;
 import org.bouncycastle.crypto.params.SLHDSAPrivateKeyParameters;
 import org.bouncycastle.crypto.params.SLHDSAPublicKeyParameters;
-import org.bouncycastle.crypto.signers.ECDSASigner;
-import org.bouncycastle.crypto.signers.MLDSASigner;
-import org.bouncycastle.crypto.signers.RSADigestSigner;
-import org.bouncycastle.crypto.signers.SLHDSASigner;
 
 /**
  * The service provider's signing key, and what it signs with: an XML Signature
@@ -51,7 +47,9 @@ import org.bouncycastle.crypto.signers.SLHDSASigner;
  *       URIs, pure, empty context.</li>
  * </ul>
  *
- * Signing runs on Bouncy Castle's lightweight API; no provider is registered.
+ * Signing runs on Apache Santuario: the JDK for RSA and ECDSA, and this library's own
+ * SignatureAlgorithmSpi on Bouncy Castle's lightweight API for ML-DSA and SLH-DSA (no
+ * provider is registered).
  */
 public final class SpKey {
     public static final String RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
@@ -74,7 +72,6 @@ public final class SpKey {
     static final String SHA512 = "http://www.w3.org/2001/04/xmlenc#sha512";
     private static final Map<ASN1ObjectIdentifier, String> CURVES = Map.of(
         X9ObjectIdentifiers.prime256v1, "P-256", SECObjectIdentifiers.secp384r1, "P-384", SECObjectIdentifiers.secp521r1, "P-521");
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final AsymmetricKeyParameter key;
     private final String type;
@@ -147,43 +144,27 @@ public final class SpKey {
         return SHA256;
     }
 
-    /** Signs the octets with the method (raw {@code r || s} for ECDSA; pure ML-DSA and SLH-DSA). */
+    /**
+     * Signs the octets with the method (raw {@code r || s} for ECDSA; pure ML-DSA and SLH-DSA):
+     * the HTTP-Redirect query signature. Santuario's SignatureAlgorithm signs, with this
+     * library's own SPI for the post-quantum methods ({@code crypto.AlgorithmTable}).
+     */
     public byte[] sign(String method, byte[] data) {
         if (!algorithms().contains(method)) throw new SamlError("signature", "the " + type + " key does not sign with " + method);
         try {
-            if (key instanceof RSAKeyParameters) {
-                RSADigestSigner signer = new RSADigestSigner(XmlEncryption.digest(hashName(method)));
-                signer.init(true, new ParametersWithRandom(key, RANDOM));
-                signer.update(data, 0, data.length);
-                return signer.generateSignature();
-            }
-            if (key instanceof ECPrivateKeyParameters ec) {
-                Digest digest = XmlEncryption.digest(hashName(method));
-                byte[] hash = new byte[digest.getDigestSize()];
-                digest.update(data, 0, data.length);
-                digest.doFinal(hash, 0);
-                ECDSASigner signer = new ECDSASigner();
-                signer.init(true, new ParametersWithRandom(ec, RANDOM));
-                BigInteger[] rs = signer.generateSignature(hash);
-                int size = (ec.getParameters().getCurve().getFieldSize() + 7) / 8;
-                byte[] out = new byte[2 * size];
-                System.arraycopy(fixed(rs[0], size), 0, out, 0, size);
-                System.arraycopy(fixed(rs[1], size), 0, out, size, size);
-                return out;
-            }
-            if (key instanceof MLDSAPrivateKeyParameters) {
-                MLDSASigner signer = new MLDSASigner();
-                signer.init(true, new ParametersWithRandom(key, RANDOM));
-                signer.update(data, 0, data.length);
-                return signer.generateSignature();
-            }
-            SLHDSASigner signer = new SLHDSASigner();
-            signer.init(true, new ParametersWithRandom(key, RANDOM));
-            return signer.generateSignature(data);
+            XmlProvider provider = AlgorithmTable.xml(AlgorithmTable.Kind.XML_SIGNATURE_METHOD, method);
+            if (provider == null) throw new IllegalArgumentException(method + " has no provider");
+            return provider.signValue(method, signingKey(), data);
         } catch (Exception err) {
             Caught.error(err);
             throw new SamlError("signature", "the message could not be signed with " + method, err);
         }
+    }
+
+    /** The key in the form its provider signs with: a JDK key for RSA and EC, else the lightweight one. */
+    java.security.Key signingKey() {
+        if (type.equals("RSA") || type.startsWith("EC ")) return jdkPrivateKey();
+        return new IyaXmlProvider.LightweightKey(key);
     }
 
     /** @return whether the certificate holds this key's public half */
@@ -213,12 +194,6 @@ public final class SpKey {
     public String pem() {
         return "-----BEGIN PRIVATE KEY-----\n" + Base64.getMimeEncoder(64, "\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).encodeToString(pkcs8(key))
             + "\n-----END PRIVATE KEY-----\n";
-    }
-
-    private static String hashName(String method) {
-        if (method.endsWith("sha384")) return "SHA-384";
-        if (method.endsWith("sha512")) return "SHA-512";
-        return "SHA-256";
     }
 
     private static String typeOf(AsymmetricKeyParameter key) {

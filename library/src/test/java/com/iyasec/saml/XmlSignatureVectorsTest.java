@@ -140,6 +140,26 @@ class XmlSignatureVectorsTest {
         assertTrue(assertThrows(SamlError.class, () -> verify(xml, certs)).getMessage().contains("is refused"));
     }
 
+    /** A second element carrying the signed element's ID is refused before anything is verified. */
+    @Test
+    void aDuplicateIdIsRefused() {
+        Map<String, Object> vector = SignatureVectorsTest.load("xml/rsa-sha256.json");
+        String xml = xmlOf(vector).replaceFirst("^<\\?xml[^>]*\\?>", "");
+        List<X509Certificate> certs = List.of(certificate(String.valueOf(vector.get("certificate_pem"))));
+        Element wrapper = Xml.parse("<w>" + xml + xml + "</w>", "the wrapper").getDocumentElement();
+        Element first = null;
+        for (org.w3c.dom.Node node = wrapper.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (node instanceof Element element) {
+                first = element;
+                break;
+            }
+        }
+        Element signed = first;
+        SamlError refused = assertThrows(SamlError.class, () -> XmlSignature.verifySigned(signed, certs, "the assertion"));
+        assertEquals("signature", refused.code);
+        assertTrue(refused.getMessage().contains("two elements carry the ID"), refused.getMessage());
+    }
+
     private static byte[] der(byte[] raw) {
         int half = raw.length / 2;
         byte[] r = new BigInteger(1, Arrays.copyOfRange(raw, 0, half)).toByteArray();
