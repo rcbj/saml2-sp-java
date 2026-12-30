@@ -219,7 +219,13 @@ comes back. An owner whose session cannot be read yet is found again on
 redelivery. Past the bound, the retry deletes, without reading them, only the
 entries it could not read at the first failure, and only while each still
 carries the sign-in marker it had then; a newer sign-in in the same slot, or an
-unreadable entry it did not see then, is kept.
+unreadable entry it did not see then, is kept. When the list of the subject's
+sessions itself cannot be read here, the SET also comes back; if it still
+cannot be read at the bound, nothing is captured, and the retry deletes nothing
+and stays pending until a delivery or a retry can read the list. The first
+listing read is the capture, and an entry listed after it is kept. A later
+delivery within the bound that reads the list replaces a first capture whose
+list could not be read.
 
 `untrack` deletes the session even when it cannot read it. When Add/Remove
 Subject is on, it keeps the sealed entry in memory (at most 1,000, the oldest

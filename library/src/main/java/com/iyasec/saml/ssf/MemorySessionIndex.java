@@ -430,11 +430,13 @@ public final class MemorySessionIndex {
      * @param unreadable the listed entries this process could not read (its
      *     key provider failed, or it lacks their key): slot to sign-in marker
      * @param entryFailure the first key provider failure on such an entry, or null
+     * @param listRead whether the list itself was read (false when it is
+     *     sealed under a key this process lacks, or could not be fetched)
      */
     record Found(List<String> ids, RuntimeException failure, List<Tracked> sessions, Map<String, String> unreadable,
-            RuntimeException entryFailure) {
+            RuntimeException entryFailure, boolean listRead) {
         Found(List<String> ids, RuntimeException failure) {
-            this(ids, failure, List.of(), Map.of(), null);
+            this(ids, failure, List.of(), Map.of(), null, failure == null);
         }
 
         @Override
@@ -496,7 +498,7 @@ public final class MemorySessionIndex {
             Caught.warn(err);
             return new Found(out, err);
         }
-        if (listed == null) return new Found(out, null);
+        if (listed == null) return new Found(out, null, List.of(), Map.of(), null, false);
         RuntimeException failure = null;
         List<String> absent = new ArrayList<>();
         for (String slot : listed) {
@@ -543,7 +545,7 @@ public final class MemorySessionIndex {
                 if (failure == null) failure = err;
             }
         }
-        return new Found(out, failure, sessions, unreadable, entryFailure);
+        return new Found(out, failure, sessions, unreadable, entryFailure, true);
     }
 
     /**

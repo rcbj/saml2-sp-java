@@ -23,12 +23,20 @@ final class RevocationRetries {
      * One removal: its event type, its subject, when it was first kept, and
      * the latest session creation time it reaches (epoch ms). Only sessions
      * created at or before {@code boundMs} are removed by it, and of the
-     * entries it could not read, only those it captured at its first failure
-     * (slot to sign-in marker).
+     * entries it could not read, only those it captured (slot to sign-in
+     * marker). {@code listed} says whether the capture came from a listing
+     * that was read: until one is, nothing is deleted unread and the retry
+     * stays pending.
      */
-    record Retry(String eventType, Map<String, String> subject, long since, long boundMs, Map<String, String> captured) {
+    record Retry(String eventType, Map<String, String> subject, long since, long boundMs, Map<String, String> captured,
+            boolean listed) {
         Retry(String eventType, Map<String, String> subject, long since, long boundMs) {
-            this(eventType, subject, since, boundMs, Map.of());
+            this(eventType, subject, since, boundMs, Map.of(), true);
+        }
+
+        /** The same retry with the capture of a listing that was read. */
+        Retry captured(Map<String, String> unreadable) {
+            return new Retry(eventType, subject, since, boundMs, unreadable, true);
         }
 
         /** The most unreadable entries one retry captures; one beyond is kept, never deleted unread. */
@@ -41,7 +49,7 @@ final class RevocationRetries {
         @Override
         public String toString() {
             return "Retry[eventType=" + eventType + ", subject=<redacted>, since=" + since + ", boundMs=" + boundMs
-                + ", captured=" + captured.size() + "]";
+                + ", captured=" + captured.size() + ", listed=" + listed + "]";
         }
     }
 
@@ -64,7 +72,8 @@ final class RevocationRetries {
                 Retry before = retries.remove(retry.key());
                 Retry kept = before == null ? retry
                     : new Retry(retry.eventType(), retry.subject(), Math.min(before.since(), retry.since()),
-                        Math.max(before.boundMs(), retry.boundMs()), union(before.captured(), retry.captured()));
+                        Math.max(before.boundMs(), retry.boundMs()), union(before.captured(), retry.captured()),
+                        before.listed() && retry.listed());
                 retries.put(retry.key(), kept);
             }
             while (retries.size() > max) {
@@ -100,6 +109,15 @@ final class RevocationRetries {
      * dropped.
      */
     void apply(long keepMs, int maxEntries, long maxMs, Predicate<Retry> apply) {
+        applyUpdating(keepMs, maxEntries, maxMs, retry -> apply.test(retry) ? null : retry);
+    }
+
+    /**
+     * {@link #apply}, where {@code apply} answers null when the retry is
+     * done, or the retry to keep in its place (the same one, or one with a
+     * new capture).
+     */
+    void applyUpdating(long keepMs, int maxEntries, long maxMs, java.util.function.UnaryOperator<Retry> apply) {
         List<Retry> turn = new ArrayList<>();
         int waiting;
         synchronized (retries) {
@@ -116,20 +134,23 @@ final class RevocationRetries {
             if (now - started >= maxMs) break;
             tried++;
             boolean done = now - retry.since() >= keepMs;
+            Retry next = retry;
             if (done) {
                 log.warn("ssf: a session removal (" + retry.eventType() + ") kept for retry is older than the cache's lifetime and is dropped");
             } else {
                 try {
-                    done = apply.test(retry);
+                    next = apply.apply(retry);
+                    done = next == null;
                 } catch (RuntimeException err) {
                     Caught.warn(err);
+                    next = retry;
                 }
                 if (done) log.info("ssf: a session removal (" + retry.eventType() + ") kept for retry is applied");
             }
             synchronized (retries) {
                 if (retries.get(retry.key()) != retry) continue;
                 retries.remove(retry.key());
-                if (!done) retries.put(retry.key(), retry);
+                if (!done) retries.put(retry.key(), next);
             }
         }
         // Once per poll: the rest wait for the next one, in turn.

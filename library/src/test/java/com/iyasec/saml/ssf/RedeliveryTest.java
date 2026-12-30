@@ -574,6 +574,53 @@ class RedeliveryTest {
     }
 
     @Test
+    void aListThatCouldNotBeReadAtFirstIsCapturedWhenItFirstCanBe() {
+        Rotated keys = new Rotated();
+        Failing store = new Failing();
+        MemorySessionIndex there = new MemorySessionIndex(store, keys.both).clock(clock);
+        MemorySessionIndex onK1 = new MemorySessionIndex(store, keys.bothOnK1).clock(clock);
+        there.add(session("L-z0", "zed"));
+        there.add(session("L-z1", "zed"));
+        MemorySessionIndex here = new MemorySessionIndex(store, keys.older).clock(clock);
+        String z0 = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-z0");
+        String z1 = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-z1");
+        List<List<String>> ended = new ArrayList<>();
+        SignalsReceiver receiver = receiver(here, ended);
+        String jti = put(Events.EVENT.get("account_disabled"), person("zed"), null);
+        receiver.pollOnce();
+        assertFalse(stub.acked.contains(jti) || stub.errs.containsKey(jti), "a list it cannot read: the SET comes back");
+        now.addAndGet(SignalsReceiver.MAX_REDELIVERY_AGE_MS);
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending());
+        assertFalse(receiver.retryList().get(0).listed(), "nothing captured yet");
+        receiver.pollOnce();
+        receiver.pollOnce();
+        assertEquals(1, receiver.retriesPending(), "the list still cannot be read: pending");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, z0));
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, z1), "and nothing is deleted");
+        // The list becomes readable here; its two entries still are not.
+        onK1.add(session("L-z2", "zed"));
+        store.changing.add(z0);
+        receiver.pollOnce();
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, z1), "captured now, and deleted");
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, z0), "this one could not be deleted yet");
+        assertEquals(1, receiver.retriesPending());
+        assertTrue(receiver.retryList().get(0).listed());
+        assertEquals(2, receiver.retryList().get(0).captured().size());
+        // Listed after that capture: a newer sign-in.
+        there.add(session("L-z3", "zed"));
+        onK1.add(session("L-z4", "zed"));
+        String z3 = CacheSeal.slot(keys.older, MemorySessionIndex.SESSIONS, "L-z3");
+        store.changing.clear();
+        receiver.pollOnce();
+        assertEquals(null, store.get(MemorySessionIndex.SESSIONS, z0));
+        assertNotNull(store.get(MemorySessionIndex.SESSIONS, z3), "an entry listed after the capture is kept");
+        assertEquals(0, receiver.retriesPending(), "with no failure");
+        assertTrue(here.contains("L-z2") && here.contains("L-z4"), "sessions signed in after the event are kept");
+        assertEquals(List.of(), ended);
+    }
+
+    @Test
     void aMarkerIsKeptByATouchAndBoundIntoTheSeal() {
         CacheStore store = new MemoryCacheStore();
         CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key()), "k1", key());

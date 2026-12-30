@@ -120,7 +120,10 @@ public final class SignalsReceiver {
      * could not read then (retry key to slot to sign-in marker). Past the
      * bound, only those are deleted unread.
      */
-    private record First(long at, Map<String, Map<String, String>> captured) {}
+    private record First(long at, Map<String, Capture> captured) {}
+
+    /** The unreadable entries a removal saw (slot to sign-in marker), and whether its listing was read. */
+    private record Capture(Map<String, String> entries, boolean listed) {}
     /**
      * The jtis evicted from {@link #redeliveries}: past the bound, so never
      * given a fresh window. Bounded the same way; the oldest goes first.
@@ -510,6 +513,11 @@ public final class SignalsReceiver {
             MemorySessionIndex.Found found = sessionsFound(eventType, subject, Long.MAX_VALUE);
             List<String> sessions = found.ids();
             RuntimeException failure = found.failure();
+            if (ending && failure == null && !found.listRead()) {
+                // The list of the subject's sessions cannot be read here:
+                // nothing is known to be removed, so the SET comes back.
+                failure = new IllegalStateException("the sessions listed for this subject cannot be read here");
+            }
             if (ending && failure == null && !found.unreadable().isEmpty()) {
                 // A session listed for the subject that this process cannot
                 // read is not deleted while the SET can still come back: the
@@ -537,7 +545,8 @@ public final class SignalsReceiver {
                 // changed), not a refusal: the SET is left for redelivery.
                 log.error("ssf: removing the sessions for " + eventType + " failed, SET " + jti + " is left for redelivery: "
                     + failure.getClass().getName());
-                unapplied.add(new RevocationRetries.Retry(eventType, subject, clock.getAsLong(), iatBound, capped(found.unreadable())));
+                unapplied.add(new RevocationRetries.Retry(eventType, subject, clock.getAsLong(), iatBound, capped(found.unreadable()),
+                    found.listRead()));
                 if (unappliedCause == null) unappliedCause = failure;
             } else if (failure != null) {
                 log.warn("ssf: some sessions for " + eventType + " could not be read: " + failure.getClass().getName());
@@ -623,10 +632,10 @@ public final class SignalsReceiver {
             types.add(retry.eventType());
             // The unreadable entries captured at the first failure: an entry
             // seen unreadable only later may be a newer sign-in.
-            Map<String, String> captured = remembered == null ? retry.captured()
-                : remembered.captured().getOrDefault(retry.key(), Map.of());
+            Capture capture = remembered == null ? null : remembered.captured().get(retry.key());
+            if (capture == null) capture = new Capture(retry.captured(), retry.listed());
             kept.add(new RevocationRetries.Retry(retry.eventType(), retry.subject(), first,
-                plusSkew(Math.min(retry.boundMs(), first)), captured));
+                plusSkew(Math.min(retry.boundMs(), first)), capture.entries(), capture.listed()));
         }
         retries.keep(kept);
         log.error("ssf-redelivery-limit: SET " + jti + " (" + String.join(", ", types) + ") could not be applied in "
@@ -643,10 +652,20 @@ public final class SignalsReceiver {
     private First firstFailure(String jti, long now, List<RevocationRetries.Retry> unapplied) {
         synchronized (redeliveries) {
             First first = redeliveries.get(jti);
-            if (first != null) return first;
+            if (first != null) {
+                // A first capture whose listing could not be read is
+                // replaced by the first later delivery that reads it.
+                for (RevocationRetries.Retry retry : unapplied) {
+                    Capture before = first.captured().get(retry.key());
+                    if ((before == null || !before.listed()) && retry.listed()) {
+                        first.captured().put(retry.key(), new Capture(retry.captured(), true));
+                    }
+                }
+                return first;
+            }
             if (evicted.contains(jti)) return null;
-            Map<String, Map<String, String>> captured = new LinkedHashMap<>();
-            for (RevocationRetries.Retry retry : unapplied) captured.put(retry.key(), retry.captured());
+            Map<String, Capture> captured = new LinkedHashMap<>();
+            for (RevocationRetries.Retry retry : unapplied) captured.put(retry.key(), new Capture(retry.captured(), retry.listed()));
             first = new First(now, captured);
             redeliveries.put(jti, first);
             while (redeliveries.size() > redeliveriesRemembered) {
@@ -698,8 +717,16 @@ public final class SignalsReceiver {
     private void applyRetries() {
         long lifetime = index.absoluteLifetimeMs();
         long keep = lifetime > 0 ? lifetime : RETRY_FALLBACK_MS;
-        retries.apply(keep, RETRIES_PER_POLL, RETRY_BUDGET_MS, retry -> {
-            MemorySessionIndex.Found found = sessionsFound(retry.eventType(), retry.subject(), retry.boundMs());
+        retries.applyUpdating(keep, RETRIES_PER_POLL, RETRY_BUDGET_MS, kept -> {
+            MemorySessionIndex.Found found = sessionsFound(kept.eventType(), kept.subject(), kept.boundMs());
+            RevocationRetries.Retry retry = kept;
+            if (!retry.listed()) {
+                // Nothing was captured: until the listing can be read the
+                // retry deletes nothing and stays pending. The first listing
+                // read becomes its capture; entries listed later are kept.
+                if (!found.listRead() || found.failure() != null) return retry;
+                retry = retry.captured(capped(found.unreadable()));
+            }
             Removal removal = removeAll(found.ids());
             List<String> removed = removal.removed();
             if (!removed.isEmpty()) {
@@ -720,7 +747,7 @@ public final class SignalsReceiver {
                 }
             }
             // An unreadable entry it did not capture is kept and is not a failure.
-            return found.failure() == null && removal.failure() == null && captured;
+            return found.failure() == null && removal.failure() == null && captured ? null : retry;
         });
     }
 
@@ -781,6 +808,7 @@ public final class SignalsReceiver {
         // A named session this process cannot read is unreadable here: within
         // the bound the removal fails, and its owner is found on redelivery.
         Map<String, String> unreadable = new LinkedHashMap<>(named.unreadable());
+        boolean listRead = named.listRead();
         java.util.LinkedHashSet<String> people = new java.util.LinkedHashSet<>();
         java.util.LinkedHashSet<String> addresses = new java.util.LinkedHashSet<>();
         for (MemorySessionIndex.Tracked session : named.sessions()) {
@@ -795,8 +823,9 @@ public final class SignalsReceiver {
             if (failure == null) failure = found.failure();
             if (entryFailure == null) entryFailure = found.entryFailure();
             unreadable.putAll(found.unreadable());
+            listRead = listRead && found.listRead();
         }
-        return new MemorySessionIndex.Found(new ArrayList<>(ids), failure, List.of(), unreadable, entryFailure);
+        return new MemorySessionIndex.Found(new ArrayList<>(ids), failure, List.of(), unreadable, entryFailure, listRead);
     }
 
     private Map<String, Object> discover() {
